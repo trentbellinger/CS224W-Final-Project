@@ -1,0 +1,12 @@
+# Round 4 (whole DGX, 8 GPUs): full B1 training, seeds 2-3 of the leading candidates, the META ablation, and C2 (entity
+# nodes), which is appended once its code is tested and takes the first free GPU.
+#   mkdir -p logs; sbatch -p gpu-dgx --gres=gpu:8 -J round4 slurm/node.sbatch configs/round4.txt
+--run-name dj            --ego disjoint
+--run-name c1_notime_dj  --recency --no-time --ego disjoint
+--run-name c1_notime_s2  --recency --no-time --seed 2
+--run-name c1_notime_s3  --recency --no-time --seed 3
+--run-name r0_s2         --seed 2
+--run-name r0_s3         --seed 3
+--run-name c1_s2         --recency --seed 2
+--run-name nometa        --no-meta
+--run-name c2            --entity

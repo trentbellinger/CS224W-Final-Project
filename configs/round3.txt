@@ -7,3 +7,4 @@
 --run-name c1_notime --recency --no-time
 --run-name wide_b2   --fan 100 100 --readout txn_acc
 --run-name deep_b2   --fan 25 10 10 --readout txn_acc
+--run-name notime    --no-time

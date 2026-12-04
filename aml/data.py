@@ -120,6 +120,45 @@ def preprocess(data_dir, dataset="HI-Small", max_edges=None):
                 pattern=pattern, pattern_names=names, attempt=attempt, n_tr=np.int64(n_tr), n_trval=np.int64(n_trval), n_acc=np.int64(n_acc))
 
 
+ENTITY_VERSION = 1                    # bump whenever `entities` changes what it returns
+
+
+def entities(data_dir, d, dataset="HI-Small", max_edges=None, cache_dir="cache"):
+    """C2: the owner (entity) of every account of `d` (arrays from `load`) and per-entity features from DATASET_accounts.csv:
+    one-hot entity type, then log(1 + number of the entity's accounts, banks and bank countries), counted over accounts that
+    appear in the transactions. Account ids are rebuilt exactly as `preprocess` builds them, and checked against `d`.
+    Returns acc_entity (one entity id per account) and x (one row per entity); cached in its own file next to `load`'s."""
+    path = os.path.join(cache_dir, f"{dataset}_{max_edges or 'all'}_entities_v{ENTITY_VERSION}.npz")
+    if os.path.exists(path):
+        with np.load(path, allow_pickle=False) as z: return {k: z[k] for k in z.files}
+    df = pd.read_csv(os.path.join(data_dir, f"{dataset}_Trans.csv"), header=0, names=COLS, usecols=range(5),
+                     dtype=dict(from_bank=np.int64, to_bank=np.int64, from_account=str, to_account=str))
+    df["timestamp"] = pd.to_datetime(df["timestamp"], format=TS)
+    df = df.sort_values("timestamp", kind="stable").reset_index(drop=True)
+    if max_edges and max_edges < len(df):
+        k = -(-len(df) // max_edges); df = df.iloc[::k].reset_index(drop=True)
+    fa, ta = fac(df.from_account, df.to_account); n_str = max(fa.max(), ta.max()) + 1
+    src, dst = fac(pd.Series(df.from_bank.to_numpy() * n_str + fa), pd.Series(df.to_bank.to_numpy() * n_str + ta))
+    assert np.array_equal(src, d["src"]) and np.array_equal(dst, d["dst"]), "account ids differ from load()'s"
+    acc = pd.read_csv(os.path.join(data_dir, f"{dataset}_accounts.csv"), dtype={"Account Number": str, "Entity ID": str})
+    acc.columns = ["bank_name", "bank", "acct", "entity", "entity_name"]
+    tab = pd.DataFrame({"id": np.r_[src, dst], "bank": np.r_[df.from_bank.to_numpy(), df.to_bank.to_numpy()],
+                        "acct": np.r_[df.from_account.to_numpy(), df.to_account.to_numpy()]}).drop_duplicates("id").sort_values("id")
+    tab = tab.merge(acc.drop_duplicates(["bank", "acct"]), on=["bank", "acct"], how="left")
+    assert len(tab) == d["n_acc"] and tab.entity.notna().all() and (tab.id.to_numpy() == np.arange(d["n_acc"])).all()
+    ent = pd.factorize(tab.entity)[0]; n_ent = ent.max() + 1
+    tab["ent"], tab["etype"] = ent, tab.entity_name.str.replace(r" #\d+$", "", regex=True)
+    tab["country"] = tab.bank_name.str.extract(r"^(.*?) Bank #\d+$")[0].fillna("US/other")
+    g = tab.groupby("ent")
+    counts = np.stack([g.size(), g.bank.nunique(), g.country.nunique()], 1).astype(np.float32)
+    etype = pd.factorize(g.etype.first())[0]
+    x = np.concatenate([onehot(etype), np.log1p(counts)], 1).astype(np.float32)
+    out = dict(acc_entity=ent.astype(np.int64), x=x)
+    os.makedirs(cache_dir, exist_ok=True)
+    tmp = f"{path[:-4]}.{os.getpid()}.tmp.npz"; np.savez(tmp, **out); os.replace(tmp, path)
+    return out
+
+
 def load(data_dir, dataset="HI-Small", max_edges=None, cache_dir="cache"):
     """`preprocess`, cached in cache_dir. Concurrent jobs may both build the cache; the atomic rename makes that harmless."""
     path = os.path.join(cache_dir, f"{dataset}_{max_edges or 'all'}_v{CACHE_VERSION}.npz")

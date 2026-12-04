@@ -15,6 +15,7 @@ Examples:
   python train.py --run-name r0                                      # the notebook's model
   python train.py --run-name smoke --max-edges 200000 --epochs 2     # quick test
   python train.py --run-name b1b2 --ego disjoint --readout txn_acc
+  python train.py --run-name c2 --entity                             # entity nodes (C2)
 """
 import argparse, json, os, socket, sys, time, warnings
 import numpy as np, pandas as pd
@@ -27,6 +28,11 @@ from aml import data as D, graph as G, model as M
 from aml.evaluate import scores, best_threshold, pattern_recall
 
 NOT_CFG = {"run_name", "data", "out", "cache", "resume", "workers"}     # settings that don't change the result
+ADDED = {"recency": False, "entity": False, "entity_fan": 10}           # settings newer than some runs: their value in older configs
+
+
+def same_cfg(a, b):                         # compare configs, reading settings an older config lacks as their defaults
+    return {**ADDED, **a} == {**ADDED, **b}
 
 
 def parse_args(argv=None):
@@ -49,6 +55,9 @@ def parse_args(argv=None):
     m.add_argument("--time", action=argparse.BooleanOptionalAction, default=True, help="absolute timestamp as a txn feature")
     m.add_argument("--recency", action=argparse.BooleanOptionalAction, default=False,
                    help="C1: time since the sender's and receiver's previous txn and since the sender last received (earlier rows only)")
+    m.add_argument("--entity", action=argparse.BooleanOptionalAction, default=False,
+                   help="C2: entity nodes (account owners, from DATASET_accounts.csv) linked to their accounts")
+    m.add_argument("--entity-fan", type=int, default=10, help="C2: accounts sampled per entity")
     t = p.add_argument_group("training")
     t.add_argument("--lr", type=float, default=0.006213)
     t.add_argument("--hidden", type=int, default=66)
@@ -100,7 +109,7 @@ def main(argv=None):
           f"device {torch.cuda.get_device_name() if device.type == 'cuda' else 'cpu'} | cpus {ncpu} | workers {workers}")
     print("config:", json.dumps(cfg))
     st = torch.load(ck, map_location="cpu", weights_only=False) if a.resume and os.path.exists(ck) else None
-    if st is not None and st["cfg"] != cfg:
+    if st is not None and not same_cfg(st["cfg"], cfg):
         sys.exit(f"{ck} was written with different settings; use another --run-name, or --no-resume to overwrite it.\n"
                  f"  checkpoint: {json.dumps(st['cfg'])}\n  this run:   {json.dumps(cfg)}")
 
@@ -110,17 +119,21 @@ def main(argv=None):
     print(f"{n_all:,} transactions | {d['n_acc']:,} accounts | illicit: {y.sum():,} ({y.mean()*100:.3f}%) | "
           f"train {n_tr:,} | val {n_trval-n_tr:,} | test {n_all-n_trval:,} | loaded in {time.time()-t0:.0f}s")
     X = G.features(d, a.time, a.meta, a.recency); Y = torch.from_numpy(y)
-    graphs = {k: G.make_graph(X, Y, d["src"], d["dst"], d["n_acc"], n) for k, n in (("tr", n_tr), ("val", n_trval), ("te", n_all))}
+    ent = D.entities(a.data, d, a.dataset, a.max_edges, a.cache) if a.entity else None
+    if ent is not None: print(f"entities: {ent['x'].shape[0]:,} owners of {d['n_acc']:,} accounts | entity inputs: {ent['x'].shape[1]}")
+    graphs = {k: G.make_graph(X, Y, d["src"], d["dst"], d["n_acc"], n, ent) for k, n in (("tr", n_tr), ("val", n_trval), ("te", n_all))}
     print(graphs["tr"], "| transaction inputs:", X.shape[1])
 
     # loaders and model
     torch.manual_seed(a.seed); np.random.seed(a.seed)
-    mk = lambda g, lo, hi, train: G.make_loader(g, lo, hi, train, a.batch_size, a.fan, a.ego, workers, device.type == "cuda")
+    mk = lambda g, lo, hi, train: G.make_loader(g, lo, hi, train, a.batch_size, a.fan, a.ego, workers, device.type == "cuda",
+                                                a.entity_fan if a.entity else None)
     tr_ld, val_ld, te_ld = mk(graphs["tr"], 0, n_tr, True), mk(graphs["val"], n_tr, n_trval, False), mk(graphs["te"], n_trval, n_all, False)
-    model = M.Net(a.hidden, 2 * len(a.fan), a.dropout, a.agg, a.readout).to(device)
+    model = M.Net(a.hidden, 2 * len(a.fan), a.dropout, a.agg, a.readout, a.entity).to(device)
     b0 = next(iter(tr_ld)); G.check_batch(b0, y)
     with torch.no_grad(): model.eval(); forward(model, b0, device)          # materialise lazy layers
-    print("first batch:", {k: b0[k].num_nodes for k in ("txn", "account")}, "nodes | parameters:", sum(p.numel() for p in model.parameters()))
+    print("first batch:", {k: b0[k].num_nodes for k in b0.node_types}, "nodes |",
+          sum(b0[e].num_edges for e in b0.edge_types), "edges | parameters:", sum(p.numel() for p in model.parameters()))
     del b0
     opt = torch.optim.Adam(model.parameters(), lr=a.lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=a.epochs, eta_min=a.lr * 0.01)

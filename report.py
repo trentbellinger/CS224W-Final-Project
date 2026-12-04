@@ -165,7 +165,7 @@ def load_run(out_dir, name, ids):
 
 def changes(cfg, base):
     fmt = lambda v: " ".join(map(str, v)) if isinstance(v, list) else ("on" if v else "off") if isinstance(v, bool) else str(v)
-    dflt = {"recency": False}
+    dflt = {"recency": False, "entity": False, "entity_fan": 10}
     out = [f"{k} {fmt(cfg.get(k, dflt.get(k)))}" for k in dict.fromkeys([*base, *cfg]) if k != "snap"
            and cfg.get(k, dflt.get(k)) != base.get(k, dflt.get(k))]
     return ", ".join(out) or "(baseline)"

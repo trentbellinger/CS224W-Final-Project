@@ -23,7 +23,7 @@ import numpy as np, pandas as pd, torch
 
 warnings.filterwarnings("ignore", message=".*can be accelerated via the 'torch-scatter' package.*")
 from aml import data as D, graph as G, model as M, evaluate as E
-from train import forward, evaluate
+from train import forward, evaluate, same_cfg
 
 
 def contaminated(src, dst, lo, hi, bs):
@@ -50,7 +50,7 @@ def main():
     cfg = json.load(open(os.path.join(a.run, "config.json")))
     if cfg["ego"] == "off": sys.exit("this run was trained without ego flags, so there are no flags to rescope")
     ck = torch.load(os.path.join(a.run, a.ckpt), map_location="cpu", weights_only=False)
-    assert ck["cfg"] == cfg, "checkpoint and config.json disagree"
+    assert same_cfg(ck["cfg"], cfg), "checkpoint and config.json disagree"
     ncpu = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
     workers = a.workers if a.workers is not None else (0 if sys.platform == "darwin" else max(1, ncpu - 1))
     torch.set_num_threads(ncpu)
@@ -62,11 +62,12 @@ def main():
     d = D.load(a.data, cfg["dataset"], cfg["max_edges"], a.cache)
     y, n_tr, n_trval = d["y"], d["n_tr"], d["n_trval"]; n_all = len(y)
     X = G.features(d, cfg["time"], cfg["meta"], cfg.get("recency", False)); Y = torch.from_numpy(y)
-    mkg = lambda n: G.make_graph(X, Y, d["src"], d["dst"], d["n_acc"], n)
+    ent = D.entities(a.data, d, cfg["dataset"], cfg["max_edges"], a.cache) if cfg.get("entity") else None
+    mkg = lambda n: G.make_graph(X, Y, d["src"], d["dst"], d["n_acc"], n, ent)
     splits = {"val": (mkg(n_trval), n_tr, n_trval), "test": (mkg(n_all), n_trval, n_all)}
     loader = lambda g, lo, hi, ego, w=workers: G.make_loader(g, lo, hi, False, cfg["batch_size"], cfg["fan"], ego, w,
-                                                            device.type == "cuda")
-    model = M.Net(cfg["hidden"], 2 * len(cfg["fan"]), cfg["dropout"], cfg["agg"], cfg["readout"]).to(device)
+                                                            device.type == "cuda", cfg.get("entity_fan", 10) if ent else None)
+    model = M.Net(cfg["hidden"], 2 * len(cfg["fan"]), cfg["dropout"], cfg["agg"], cfg["readout"], ent is not None).to(device)
     g, lo, hi = splits["val"]
     with torch.no_grad(): model.eval(); forward(model, next(iter(loader(g, lo, hi, a.modes[0], 0))), device)  # materialise lazy layers
     model.load_state_dict(ck["model"])

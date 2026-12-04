@@ -2,7 +2,7 @@
 import torch, torch.nn as nn, torch.nn.functional as F
 from torch_geometric.nn import BatchNorm, Linear
 from torch_geometric.utils import scatter
-from .graph import ETS
+from .graph import ETS, E2A, A2E
 
 
 class Conv(nn.Module):
@@ -30,16 +30,21 @@ class Conv(nn.Module):
 
 
 class Net(nn.Module):
-    """Every relation has its own Conv per layer; each node type mixes its two relations jointly (concat + MLP), then
+    """Every relation has its own Conv per layer; each node type mixes its incoming relations jointly (concat + MLP), then
     h <- (h + ReLU(BN(.))) / 2. readout="txn": head on the seed txn state (notebook). readout="txn_acc": head on
-    [h_txn, h_sender, h_receiver] of the seed (IMPROVEMENTS B2)."""
-    def __init__(self, h, n_layers, final_dropout, agg="pna", readout="txn"):
+    [h_txn, h_sender, h_receiver] of the seed (IMPROVEMENTS B2). entity=True (C2): entity nodes; accounts also take their
+    owner's state (one message, summed), and entities aggregate their accounts (PNA). Without it, the parameters are
+    exactly those of earlier runs, so their checkpoints load."""
+    def __init__(self, h, n_layers, final_dropout, agg="pna", readout="txn", entity=False):
         super().__init__()
         assert agg in ("pna", "sum") and readout in ("txn", "txn_acc")
-        NT = ("account", "txn"); self.readout = readout
+        NT = ("account", "txn") + (("entity",) if entity else ()); self.readout = readout
+        self.ets = ETS + ([E2A, A2E] if entity else [])
+        n_in = {k: sum(e[2] == k for e in self.ets) for k in NT}                          # relations into each node type
+        pna = lambda e: agg == "pna" and e[2] in ("account", "entity") and e != E2A       # an account has exactly one owner
         self.emb   = nn.ModuleDict({k: Linear(-1, h) for k in NT})                       # lazy: feature dims differ
-        self.convs = nn.ModuleList([nn.ModuleDict({"_".join(e): Conv(h, agg == "pna" and e[2] == "account") for e in ETS}) for _ in range(n_layers)])
-        self.mix   = nn.ModuleList([nn.ModuleDict({k: nn.Sequential(nn.Linear(2 * h, h), nn.ReLU(), nn.Linear(h, h)) for k in NT}) for _ in range(n_layers)])
+        self.convs = nn.ModuleList([nn.ModuleDict({"_".join(e): Conv(h, pna(e)) for e in self.ets}) for _ in range(n_layers)])
+        self.mix   = nn.ModuleList([nn.ModuleDict({k: nn.Sequential(nn.Linear(n_in[k] * h, h), nn.ReLU(), nn.Linear(h, h)) for k in NT}) for _ in range(n_layers)])
         self.bns   = nn.ModuleList([nn.ModuleDict({k: BatchNorm(h) for k in NT}) for _ in range(n_layers)])
         self.head  = nn.Sequential(Linear((3 if readout == "txn_acc" else 1) * h, 50), nn.ReLU(), nn.Dropout(final_dropout),
                                    Linear(50, 25), nn.ReLU(), nn.Dropout(final_dropout), Linear(25, 2))
@@ -47,8 +52,8 @@ class Net(nn.Module):
     def forward(self, x, edge_index, bs, seed_acc=None):
         x = {k: self.emb[k](v) for k, v in x.items()}
         for convs, mix, bn in zip(self.convs, self.mix, self.bns):
-            outs = {"account": [], "txn": []}
-            for e in ETS:                                   # fixed order: txn gets [sender, receiver], account gets [sent, received]
+            outs = {k: [] for k in x}
+            for e in self.ets:                              # fixed order: txn gets [sender, receiver], account [sent, received(, owner)]
                 outs[e[2]].append(convs["_".join(e)](x[e[0]], x[e[2]], edge_index[e]))
             x = {k: (x[k] + F.relu(bn[k](mix[k](torch.cat(outs[k], -1))))) / 2 for k in x}
         z = x["txn"][:bs]

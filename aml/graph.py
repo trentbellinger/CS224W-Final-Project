@@ -1,4 +1,4 @@
-"""Bipartite heterogeneous graph, neighbour loaders and ego IDs (notebook sections 2-3)."""
+"""Bipartite heterogeneous graph, neighbour loaders and ego IDs (notebook sections 2-3), plus optional entity nodes (C2)."""
 import numpy as np, torch
 from torch_geometric.data import HeteroData
 from torch_geometric.loader import NeighborLoader
@@ -7,6 +7,7 @@ from .data import onehot, recency
 S2T, R2T = ("account", "sends", "txn"),    ("account", "receives", "txn")
 T2S, T2R = ("txn", "sent_by", "account"), ("txn", "received_by", "account")
 PAIRS = [(S2T, T2S), (R2T, T2R)]; ETS = [e for p in PAIRS for e in p]
+E2A, A2E = ("entity", "owns", "account"), ("account", "owned_by", "entity")     # C2: an account's owner, an owner's accounts
 EGO_MODES = ("off", "shared", "disjoint")
 
 
@@ -26,20 +27,29 @@ def features(d, use_time=True, use_meta=True, use_recency=False):
     return torch.from_numpy(np.concatenate(parts, 1))
 
 
-def make_graph(X, Y, src, dst, n_acc, n):           # graph of the first n (time-ordered) transactions
+def make_graph(X, Y, src, dst, n_acc, n, ent=None):  # graph of the first n (time-ordered) transactions
     g = HeteroData()
     g["account"].x = torch.zeros(n_acc, 1)          # placeholder, as in Multi-GNN
     g["txn"].x, g["txn"].y = X[:n], Y[:n]
     t = torch.arange(n)
     for (fw, bw), acc_id in zip(PAIRS, (src, dst)):  # sender links, then receiver links, in both directions
         a = torch.as_tensor(acc_id[:n]); g[fw].edge_index, g[bw].edge_index = torch.stack([a, t]), torch.stack([t, a])
+    if ent is not None:                             # C2: ownership is static, so every graph has all of it (ent: entities())
+        g["entity"].x = torch.from_numpy(ent["x"])
+        a, e = torch.arange(n_acc), torch.from_numpy(ent["acc_entity"])
+        g[E2A].edge_index, g[A2E].edge_index = torch.stack([e, a]), torch.stack([a, e])
     return g
 
 
-def num_neighbors(fan):
-    """Hops alternate txn->account (all: exactly one sender, one receiver) and account->txn (subsampled to `fan`)."""
+def num_neighbors(fan, entity_fan=None):
+    """Hops alternate txn->account (all: exactly one sender, one receiver) and account->txn (subsampled to `fan`).
+    With entity_fan (C2), an account fetches its owner, and the owner up to entity_fan of its accounts, except near the
+    end, where those accounts would arrive too late to bring their own txns. With fan [25, 10] only the seed's two accounts
+    fetch owners: seed -> its accounts -> their owners -> the owners' other accounts -> those accounts' txns (4 layers)."""
     L = 2 * len(fan)
-    return {**{e: [-1] * L for e in (S2T, R2T)}, **{e: [f for f in fan for _ in (0, 1)] for e in (T2S, T2R)}}
+    nn_ = {**{e: [-1] * L for e in (S2T, R2T)}, **{e: [f for f in fan for _ in (0, 1)] for e in (T2S, T2R)}}
+    if entity_fan is not None: nn_[E2A], nn_[A2E] = [-1] * (L - 2) + [0, 0], [entity_fan] * L
+    return nn_
 
 
 class Prep:
@@ -66,9 +76,9 @@ class Prep:
         return b
 
 
-def make_loader(g, lo, hi, train, batch_size, fan, ego, workers=0, pin_memory=False):
+def make_loader(g, lo, hi, train, batch_size, fan, ego, workers=0, pin_memory=False, entity_fan=None):
     """Seeds are txns lo..hi-1. Training shuffles; evaluation keeps time order with 2x larger batches."""
-    return NeighborLoader(g, num_neighbors=num_neighbors(fan), input_nodes=("txn", torch.arange(lo, hi)),
+    return NeighborLoader(g, num_neighbors=num_neighbors(fan, entity_fan), input_nodes=("txn", torch.arange(lo, hi)),
                           batch_size=batch_size * (1 if train else 2), shuffle=train, transform=Prep(ego),
                           disjoint=ego == "disjoint", num_workers=workers,
                           persistent_workers=train and workers > 0, pin_memory=pin_memory)
