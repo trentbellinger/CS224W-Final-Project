@@ -50,6 +50,23 @@ def temporal_split(t_sec, unit, props=(0.6, 0.2, 0.2)):   # day-boundary cuts cl
     return int(cs[best[0]]), int(cs[best[1]])               # number of txns in train / train+val
 
 
+def recency(src, dst, t):
+    """IMPROVEMENTS C1. Per txn: time since the sender's previous txn (any role), since the receiver's previous txn,
+    and since the sender last received money, as log1p(minutes). Only strictly earlier rows count; rows are in time
+    order, and within a minute the file's row order follows event order (a receipt is listed before the payment it
+    funds). Returns gaps (n, 3) and 0/1 flags (n, 3) for "no earlier event", whose gap is set to the data's time span."""
+    n = len(src); rows = np.arange(n)
+    def last_before(ev_acc, ev_row, q_acc):         # row of the query account's last event before the query row, or -1
+        key = ev_acc.astype(np.int64) * n + ev_row; o = np.argsort(key, kind="stable"); key, ev_row = key[o], ev_row[o]
+        i = np.searchsorted(key, q_acc.astype(np.int64) * n + rows) - 1; j = np.maximum(i, 0)
+        return np.where((i >= 0) & (key[j] // n == q_acc), ev_row[j], -1)
+    both, both_rows = np.r_[src, dst], np.r_[rows, rows]
+    prev = np.stack([last_before(both, both_rows, src), last_before(both, both_rows, dst), last_before(dst, rows, src)], 1)
+    none = prev < 0
+    gap = np.where(none, t.max() - t.min(), t[:, None] - t[np.maximum(prev, 0)])
+    return np.log1p(gap / 60).astype(np.float32), none.astype(np.uint8)
+
+
 def account_meta(path, df, src, dst, n_acc):
     """Pairwise 0/1 txn features from the accounts file: same_bank, same_entity, self_transfer, same_country,
     cross_currency, then one-hot sender and receiver entity type."""

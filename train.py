@@ -8,7 +8,7 @@ Defaults reproduce the notebook. Everything a run writes goes to OUT/RUN_NAME/:
   results.json   both protocols, recall per laundering pattern
   probs_best05.npz, best05.pt   val/test probabilities and weights of the epoch with the best val F1 at threshold 0.5
                                 (the paper's protocol, IMPROVEMENTS A1)
-  probs_ensemble.npz            snapshot-ensemble val/test probabilities (our protocol: ensemble + val-tuned threshold)
+  probs_best.npz, best.pt       the same for the epoch with the best val F1 at its val-tuned threshold (our protocol)
 Score and compare finished runs with analyze.py.
 
 Examples:
@@ -47,6 +47,8 @@ def parse_args(argv=None):
     m.add_argument("--readout", choices=["txn", "txn_acc"], default="txn", help="txn_acc: also read out the seed's two accounts (B2)")
     m.add_argument("--meta", action=argparse.BooleanOptionalAction, default=True, help="account-metadata txn features")
     m.add_argument("--time", action=argparse.BooleanOptionalAction, default=True, help="absolute timestamp as a txn feature")
+    m.add_argument("--recency", action=argparse.BooleanOptionalAction, default=False,
+                   help="C1: time since the sender's and receiver's previous txn and since the sender last received (earlier rows only)")
     t = p.add_argument_group("training")
     t.add_argument("--lr", type=float, default=0.006213)
     t.add_argument("--hidden", type=int, default=66)
@@ -55,7 +57,6 @@ def parse_args(argv=None):
     t.add_argument("--dropout", type=float, default=0.105, help="dropout in the readout MLP")
     t.add_argument("--batch-size", type=int, default=1024, help="seeds per training batch; evaluation uses 2x")
     t.add_argument("--epochs", type=int, default=30, help="also the length of the cosine LR schedule")
-    t.add_argument("--snap", type=int, default=5, help="ensemble the last SNAP epochs")
     t.add_argument("--clip", type=float, default=1.0, help="gradient-norm clipping")
     t.add_argument("--seed", type=int, default=1)
     t.add_argument("--max-edges", type=int, default=None,
@@ -108,7 +109,7 @@ def main(argv=None):
     y, n_tr, n_trval = d["y"], d["n_tr"], d["n_trval"]; n_all = len(y)
     print(f"{n_all:,} transactions | {d['n_acc']:,} accounts | illicit: {y.sum():,} ({y.mean()*100:.3f}%) | "
           f"train {n_tr:,} | val {n_trval-n_tr:,} | test {n_all-n_trval:,} | loaded in {time.time()-t0:.0f}s")
-    X = G.features(d, a.time, a.meta); Y = torch.from_numpy(y)
+    X = G.features(d, a.time, a.meta, a.recency); Y = torch.from_numpy(y)
     graphs = {k: G.make_graph(X, Y, d["src"], d["dst"], d["n_acc"], n) for k, n in (("tr", n_tr), ("val", n_trval), ("te", n_all))}
     print(graphs["tr"], "| transaction inputs:", X.shape[1])
 
@@ -126,13 +127,15 @@ def main(argv=None):
     loss_fn = nn.CrossEntropyLoss(weight=torch.tensor([a.w_ce1, a.w_ce2], device=device))
     VI, TI = np.arange(n_tr, n_trval), np.arange(n_trval, n_all)             # evaluation order (loaders do not shuffle)
 
-    # best: epoch with the best val F1 at the val-tuned threshold. best05: epoch with the best val F1 at 0.5 (paper's protocol);
-    # its probabilities and weights live in the checkpoint, so they always agree with it after a resume.
-    best, best05, snaps, hist, start = dict(val_f1=-1), dict(val_f1=-1), [], [], 0
+    # best: epoch with the best val F1 at its val-tuned threshold (our protocol). best05: epoch with the best val F1 at 0.5
+    # (paper's protocol). Their probabilities and weights live in the checkpoint, so they always agree with it after a resume.
+    best, best05, hist, start = dict(val_f1=-1), dict(val_f1=-1), [], 0
     if st is not None:
         model.load_state_dict(st["model"]); opt.load_state_dict(st["opt"]); sched.load_state_dict(st["sched"])
-        best, best05, snaps, hist, start = st["best"], st["best05"], st["snaps"], st["hist"], st["epoch"]; print(f"resumed from epoch {start}")
+        best, best05, hist, start = st["best"], st["best05"], st["hist"], st["epoch"]; print(f"resumed from epoch {start}")
         del st
+    keep = lambda ep, vp, tp_, **kw: dict(epoch=ep + 1, val_prob=vp, test_prob=tp_, **kw,
+                                          model={k: w.detach().cpu().clone() for k, w in model.state_dict().items()})
     write_text(os.path.join(run_dir, "config.json"), json.dumps(cfg, indent=2))
 
     for ep in range(start, a.epochs):
@@ -148,15 +151,11 @@ def main(argv=None):
         sched.step(); tr_f1 = f1_score(torch.cat(tt).numpy(), torch.cat(tp).numpy(), zero_division=0); t_train = time.time() - t0
         vp, vi = evaluate(model, val_ld, device); tp_, ti = evaluate(model, te_ld, device)
         assert np.array_equal(vi, VI) and np.array_equal(ti, TI)
-        if ep >= a.epochs - a.snap: snaps.append((vp, tp_))
         thr, _ = best_threshold(y[vi], vp)                                   # tuned on validation only
         v, t = scores(y[vi], vp >= thr), scores(y[ti], tp_ >= thr)
         v05, t05 = scores(y[vi], vp >= 0.5), scores(y[ti], tp_ >= 0.5)    # plain argmax
-        if v["f1"] > best["val_f1"]:
-            best = dict(epoch=ep + 1, val_f1=v["f1"], thr=thr, test=t)
-        if v05["f1"] > best05["val_f1"]:
-            best05 = dict(epoch=ep + 1, val_f1=v05["f1"], test=t05, val_prob=vp, test_prob=tp_,
-                          model={k: w.detach().cpu().clone() for k, w in model.state_dict().items()})
+        if v["f1"] > best["val_f1"]: best = keep(ep, vp, tp_, val_f1=v["f1"], thr=thr, test=t)
+        if v05["f1"] > best05["val_f1"]: best05 = keep(ep, vp, tp_, val_f1=v05["f1"], thr=0.5, test=t05)
         mem = torch.cuda.max_memory_allocated() / 2**30 if device.type == "cuda" else 0.0
         hist.append(dict(epoch=ep + 1, loss=float(np.mean(losses)), train_f1=tr_f1, thr=thr, val=v, test=t, val_05=v05, test_05=t05,
                          train_s=t_train, total_s=time.time() - t0, peak_gpu_gb=mem))
@@ -164,32 +163,28 @@ def main(argv=None):
               f"| thr {thr:.2f} | test F1 {t['f1']:.3f} (P {t['prec']:.3f} R {t['rec']:.3f}) | @0.5 val {v05['f1']:.3f} test {t05['f1']:.3f} "
               f"| {t_train:.0f}s train, {time.time()-t0:.0f}s total | peak GPU {mem:.1f} GB")
         state = dict(cfg=cfg, model=model.state_dict(), opt=opt.state_dict(), sched=sched.state_dict(),
-                     best=best, best05=best05, snaps=snaps, hist=hist, epoch=ep + 1)
+                     best=best, best05=best05, hist=hist, epoch=ep + 1)
         save_atomic(lambda p: torch.save(state, p), ck)
         save_atomic(lambda p: write_text(p, "".join(json.dumps(h) + "\n" for h in hist)), os.path.join(run_dir, "metrics.jsonl"))
 
-    b05 = best05; p05 = {k: b05[k] for k in ("epoch", "val_f1", "test")}
-    np.savez_compressed(os.path.join(run_dir, "probs_best05.npz"), val_prob=b05["val_prob"], test_prob=b05["test_prob"],
-                        val_ids=VI, test_ids=TI, epoch=b05["epoch"])
-    torch.save(dict(cfg=cfg, epoch=b05["epoch"], model=b05["model"]), os.path.join(run_dir, "best05.pt"))
-    print(f"paper protocol: best val F1@0.5 {b05['val_f1']:.4f} at epoch {b05['epoch']} -> test F1@0.5 {b05['test']['f1']:.4f} "
-          f"(P {b05['test']['prec']:.3f}, R {b05['test']['rec']:.3f})")
-    print(f"best val F1 (tuned threshold) {best['val_f1']:.4f} at epoch {best['epoch']} -> test F1 {best['test']['f1']:.4f} "
-          f"(P {best['test']['prec']:.3f}, R {best['test']['rec']:.3f}) at threshold {best['thr']:.2f}")
-    va, ta = (np.mean([s_[i] for s_ in snaps], 0) for i in (0, 1))              # snapshot ensemble
-    thr, _ = best_threshold(y[VI], va)
-    ens = dict(n=len(snaps), thr=thr, val=scores(y[VI], va >= thr), test=scores(y[TI], ta >= thr))
-    np.savez_compressed(os.path.join(run_dir, "probs_ensemble.npz"), val_prob=va, test_prob=ta, val_ids=VI, test_ids=TI)
-    print(f"our protocol: snapshot ensemble (last {len(snaps)} epochs), thr {thr:.2f} | val F1 {ens['val']['f1']:.4f} | test F1 {ens['test']['f1']:.4f} "
-          f"(P {ens['test']['prec']:.3f}, R {ens['test']['rec']:.3f})")
+    summary = {}
+    for name, label, b in (("best05", "paper", best05), ("best", "ours", best)):
+        np.savez_compressed(os.path.join(run_dir, f"probs_{name}.npz"), val_prob=b["val_prob"], test_prob=b["test_prob"],
+                            val_ids=VI, test_ids=TI, epoch=b["epoch"])
+        torch.save(dict(cfg=cfg, epoch=b["epoch"], model=b["model"]), os.path.join(run_dir, f"{name}.pt"))
+        summary[label] = {k: b[k] for k in ("epoch", "val_f1", "thr", "test")}
+        print(f"{label} protocol: best val F1 at {'threshold 0.5' if label == 'paper' else 'the val-tuned threshold'} "
+              f"{b['val_f1']:.4f} at epoch {b['epoch']} -> test F1 {b['test']['f1']:.4f} (P {b['test']['prec']:.3f}, "
+              f"R {b['test']['rec']:.3f}) at threshold {b['thr']:.2f}")
 
     # recall per laundering pattern on test, under both protocols
-    rec = pd.concat({"paper": pattern_recall(d, TI, b05["test_prob"] >= 0.5), "ours": pattern_recall(d, TI, ta >= thr)}, axis=1)
+    rec = pd.concat({"paper": pattern_recall(d, TI, best05["test_prob"] >= 0.5),
+                     "ours": pattern_recall(d, TI, best["test_prob"] >= best["thr"])}, axis=1)
     print(rec.round(3))
     rec_rows = [dict(pattern=k, n=int(r[("ours", "n")]), recall_paper=r[("paper", "recall")], recall_ours=r[("ours", "recall")])
                 for k, r in rec.iterrows()]
     write_text(os.path.join(run_dir, "results.json"),
-               json.dumps(dict(paper_protocol=p05, ensemble=ens, best_tuned=best, pattern_recall=rec_rows), indent=2, default=float))
+               json.dumps(dict(paper_protocol=summary["paper"], ours=summary["ours"], pattern_recall=rec_rows), indent=2, default=float))
 
 if __name__ == "__main__":
     main()

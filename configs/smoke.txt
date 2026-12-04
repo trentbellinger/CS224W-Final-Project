@@ -1,4 +1,4 @@
 # Quick end-to-end check on a thinned graph (about 200k txns), a few minutes per run. Rerun with --no-resume appended
 # to a line, or delete outputs/smoke_*, to start over.
---run-name smoke_shared   --max-edges 200000 --epochs 3 --snap 2
---run-name smoke_disjoint --max-edges 200000 --epochs 3 --snap 2 --ego disjoint --readout txn_acc
+--run-name smoke_shared   --max-edges 200000 --epochs 3
+--run-name smoke_disjoint --max-edges 200000 --epochs 3 --ego disjoint --readout txn_acc

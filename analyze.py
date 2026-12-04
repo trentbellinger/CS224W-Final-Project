@@ -3,7 +3,7 @@
 
   paper  test F1 at threshold 0.5, at the epoch with the best validation F1 at 0.5 (Egressy et al.'s protocol;
          their numbers are 5-seed means, ours are single runs)
-  ours   snapshot ensemble of the last epochs, threshold tuned on validation
+  ours   test F1 at the epoch with the best validation F1 at its validation-tuned threshold, at that threshold
 
 The bootstrap resamples test transactions with Poisson weights, keeping all legs of one laundering attempt together.
 It covers test-sample uncertainty, not training randomness. With several runs, every run is scored on the same
@@ -22,12 +22,14 @@ PROTOCOLS = ("paper", "ours")
 def load_run(run_dir):
     f = lambda n: os.path.join(run_dir, n)
     cfg, res = json.load(open(f("config.json"))), json.load(open(f("results.json")))
-    b05, ens = np.load(f("probs_best05.npz")), np.load(f("probs_ensemble.npz"))
-    assert np.array_equal(b05["test_ids"], ens["test_ids"])
-    return dict(name=os.path.basename(os.path.normpath(run_dir)), cfg=cfg, res=res, ids=ens["test_ids"],
-                pred=dict(paper=b05["test_prob"] >= 0.5, ours=ens["test_prob"] >= res["ensemble"]["thr"]),
-                note=dict(paper=f"epoch {res['paper_protocol']['epoch']}",
-                          ours=f"last {res['ensemble']['n']} epochs, thr {res['ensemble']['thr']:.2f}"))
+    if "ours" not in res or not os.path.exists(f("probs_best.npz")):
+        raise SystemExit(f"{run_dir} predates the best-epoch protocol (no probs_best.npz); retrain it with the current train.py")
+    b05, best = np.load(f("probs_best05.npz")), np.load(f("probs_best.npz"))
+    assert np.array_equal(b05["test_ids"], best["test_ids"])
+    return dict(name=os.path.basename(os.path.normpath(run_dir)), cfg=cfg, res=res, ids=best["test_ids"],
+                pred=dict(paper=b05["test_prob"] >= 0.5, ours=best["test_prob"] >= res["ours"]["thr"]),
+                note={pr: f"epoch {res[k]['epoch']}, thr {res[k].get('thr', 0.5):.2f}"
+                      for pr, k in (("paper", "paper_protocol"), ("ours", "ours"))})
 
 
 def main():

@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """B1 quick check (IMPROVEMENTS B1): re-score a trained checkpoint with shared vs disjoint evaluation loaders.
 
-No retraining. Loads OUT/RUN/best05.pt (the paper-protocol epoch) and scores validation and test in time order once
+No retraining. Loads OUT/RUN/best05.pt (the paper-protocol epoch; --ckpt best.pt for the epoch our protocol reports,
+the best val F1 at a tuned threshold) and scores validation and test in time order once
 per requested pass (default: 3 shared, then 3 disjoint). Neighbour sampling is random, so repeated passes of one mode
 differ: on a full-data checkpoint, two shared passes differed by up to ~2 test-F1 points, with bootstrap intervals that
 exclude 0 (the bootstrap covers the test sample, not sampling). So judge modes by their mean over passes against the
@@ -37,7 +38,7 @@ def contaminated(src, dst, lo, hi, bs):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("run", help="run folder, e.g. outputs/r0")
-    p.add_argument("--ckpt", default="best05.pt", help="weights file inside the run folder")
+    p.add_argument("--ckpt", default="best05.pt", help="weights file inside the run folder: best05.pt (paper) or best.pt (ours)")
     p.add_argument("--modes", nargs="+", choices=["shared", "disjoint"], default=["shared"] * 3 + ["disjoint"] * 3,
                    help="evaluation ego modes, one pass each; the first is the reference")
     p.add_argument("--n-boot", type=int, default=1000)
@@ -60,7 +61,7 @@ def main():
 
     d = D.load(a.data, cfg["dataset"], cfg["max_edges"], a.cache)
     y, n_tr, n_trval = d["y"], d["n_tr"], d["n_trval"]; n_all = len(y)
-    X = G.features(d, cfg["time"], cfg["meta"]); Y = torch.from_numpy(y)
+    X = G.features(d, cfg["time"], cfg["meta"], cfg.get("recency", False)); Y = torch.from_numpy(y)
     mkg = lambda n: G.make_graph(X, Y, d["src"], d["dst"], d["n_acc"], n)
     splits = {"val": (mkg(n_trval), n_tr, n_trval), "test": (mkg(n_all), n_trval, n_all)}
     loader = lambda g, lo, hi, ego, w=workers: G.make_loader(g, lo, hi, False, cfg["batch_size"], cfg["fan"], ego, w,
@@ -92,8 +93,11 @@ def main():
     tab = pd.DataFrame(rows).rename(columns={"pass_": "pass"})
     print(f"\nF1 per pass (tuned thresholds: {', '.join(f'{n} {t:.2f}' for n, t in thr.items())})")
     print(tab.pivot_table(index=["split", "rule"], columns="pass", values="F1", sort=False)[names].round(2).to_string())
-    rec = json.load(open(os.path.join(a.run, "results.json")))["paper_protocol"] if os.path.exists(os.path.join(a.run, "results.json")) else None
-    if rec: print(f"(recorded at training time, epoch {rec['epoch']}: val F1@0.5 {rec['val_f1']*100:.2f}, test F1@0.5 {rec['test']['f1']*100:.2f})")
+    res = json.load(open(os.path.join(a.run, "results.json"))) if os.path.exists(os.path.join(a.run, "results.json")) else {}
+    for k in ("paper_protocol", "ours"):     # what training recorded for this epoch, at its threshold
+        if k in res and res[k]["epoch"] == ck["epoch"]:
+            r = res[k]; print(f"(recorded at training time, epoch {r['epoch']}, threshold {r.get('thr', 0.5):.2f}: "
+                              f"val F1 {r['val_f1']*100:.2f}, test F1 {r['test']['f1']*100:.2f})")
     tab["mode"] = tab["pass"].str.split("#").str[0]
     summ = tab.groupby(["split", "rule", "mode"], sort=False).F1.agg(["mean", "std", "min", "max", "count"]).unstack("mode")
     print("\nF1 by mode over its passes (mean, std = pass-to-pass sampling spread):")

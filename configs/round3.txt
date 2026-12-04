@@ -1,0 +1,5 @@
+# Round 3: each run is r0 plus one change. Run on one whole node: sbatch -J round3 slurm/node.sbatch configs/round3.txt
+--run-name b2   --readout txn_acc
+--run-name c1   --recency
+--run-name wide --fan 100 100
+--run-name deep --fan 25 10 10

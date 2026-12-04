@@ -2,7 +2,7 @@
 import numpy as np, torch
 from torch_geometric.data import HeteroData
 from torch_geometric.loader import NeighborLoader
-from .data import onehot
+from .data import onehot, recency
 
 S2T, R2T = ("account", "sends", "txn"),    ("account", "receives", "txn")
 T2S, T2R = ("txn", "sent_by", "account"), ("txn", "received_by", "account")
@@ -14,13 +14,15 @@ def zs(a, ref):                                     # z-score `a` with the mean/
     sd = ref.std(0); return ((a - ref.mean(0)) / np.where(sd == 0, 1, sd)).astype(np.float32)
 
 
-def features(d, use_time=True, use_meta=True):
+def features(d, use_time=True, use_meta=True, use_recency=False):
     """Transaction inputs: [timestamp, log-amount] and the ports z-scored on training rows, one-hot currency and
-    payment format, then the 0/1 account-metadata flags."""
+    payment format, the 0/1 account-metadata flags, then (C1) the z-scored recency gaps and their no-earlier-event flags."""
     n_tr, num, port = d["n_tr"], d["num"], d["port"].astype(np.float64)
     cols = [0, 1] if use_time else [1]
     parts = [zs(num[:, cols], num[:n_tr, cols]), onehot(d["recv_cur"]), onehot(d["fmt"]), zs(port, port[:n_tr])]
     if use_meta: parts.append(d["meta"].astype(np.float32))
+    if use_recency:
+        gap, none = recency(d["src"], d["dst"], num[:, 0]); parts += [zs(gap, gap[:n_tr]), none.astype(np.float32)]
     return torch.from_numpy(np.concatenate(parts, 1))
 
 
