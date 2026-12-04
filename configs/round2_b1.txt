@@ -1,0 +1,6 @@
+# Round 2, only if the B1 quick check on round 1's checkpoints passes. Together with round 1 this completes the
+# 2x2 of ego mode (shared, disjoint) x readout (txn, txn_acc).
+#   python analyze.py outputs/r0 outputs/b1_only outputs/b1b2           (B1 alone, and B1 + B2, vs the baseline)
+#   python analyze.py outputs/b2_shared outputs/b1b2                    (B1 given B2)
+--run-name b1_only --ego disjoint
+--run-name b1b2    --ego disjoint --readout txn_acc

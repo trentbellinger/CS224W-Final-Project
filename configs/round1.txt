@@ -1,0 +1,6 @@
+# Round 1: baseline and B2. Compare with: python analyze.py outputs/r0 outputs/b2_shared --patterns
+# Then run the B1 quick check on both checkpoints: python eval_ckpt.py outputs/r0 (and outputs/b2_shared)
+--run-name r0
+--run-name b2_shared --readout txn_acc
+# dropped for now (C3, account-metadata ablation):
+# --run-name r0_nometa --no-meta
