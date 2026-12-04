@@ -138,7 +138,8 @@ def discover(out_dir, names):
         names = []
         for f in sorted(glob.glob(os.path.join(out_dir, "*", "config.json"))):
             nm, cfg = os.path.basename(os.path.dirname(f)), json.load(open(f))
-            if nm.startswith(("smoke", "_")) or cfg.get("epochs", 0) <= 1 or cfg.get("max_edges"): continue
+            if (nm.startswith(("smoke", "_")) or cfg.get("epochs", 0) <= 1 or cfg.get("max_edges")
+                    or os.path.islink(os.path.dirname(f))): continue        # a symlinked folder is an alias of another run
             names.append(nm)
     names = [n for n in ORDER if n in names] + [n for n in names if n not in ORDER]
     if BASE not in names: raise SystemExit(f"the baseline {BASE} is needed")
