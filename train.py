@@ -1,0 +1,190 @@
+#!/usr/bin/env python
+"""Train the node-only bipartite GNN on IBM AML (script version of multignn_bipartite_pyg_nodeonly.ipynb).
+
+Defaults reproduce the notebook. Everything a run writes goes to OUT/RUN_NAME/:
+  config.json    settings of the run (a checkpoint only resumes a run with identical settings)
+  ckpt.pt        written every epoch; rerunning the same command resumes from it
+  metrics.jsonl  one line per finished epoch
+  probs.npz      snapshot-ensemble val/test probabilities
+  results.json   best-val epoch, snapshot ensemble, recall per laundering pattern
+
+Examples:
+  python train.py --run-name r0                                      # the notebook's model
+  python train.py --run-name smoke --max-edges 200000 --epochs 2     # quick test
+  python train.py --run-name b1b2 --ego disjoint --readout txn_acc
+"""
+import argparse, json, os, socket, sys, time, warnings
+import numpy as np, pandas as pd
+import torch, torch.nn as nn
+from sklearn.metrics import f1_score, precision_score, recall_score, precision_recall_curve
+from tqdm.auto import tqdm
+
+warnings.filterwarnings("ignore", message=".*can be accelerated via the 'torch-scatter' package.*")
+from aml import data as D, graph as G, model as M
+
+NOT_CFG = {"run_name", "data", "out", "cache", "resume", "workers"}     # settings that don't change the result
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    io = p.add_argument_group("run and paths")
+    io.add_argument("--run-name", required=True, help="outputs go to OUT/RUN_NAME/")
+    io.add_argument("--data", default="data", help="folder with DATASET_Trans.csv, _Patterns.txt, _accounts.csv")
+    io.add_argument("--dataset", default="HI-Small")
+    io.add_argument("--out", default="outputs")
+    io.add_argument("--cache", default="cache", help="preprocessed arrays, shared by all runs")
+    io.add_argument("--no-resume", dest="resume", action="store_false", help="start over even if a checkpoint exists")
+    io.add_argument("--workers", type=int, default=None, help="sampling processes (default: allocated CPUs - 1)")
+    m = p.add_argument_group("model and features")
+    m.add_argument("--fan", type=int, nargs="+", default=[25, 10], help="neighbours sampled per account-hop; layers = 2*len(fan)")
+    m.add_argument("--agg", choices=["pna", "sum"], default="pna", help="aggregation at account nodes")
+    m.add_argument("--ego", choices=G.EGO_MODES, default="shared",
+                   help="ego flags: off | shared (one merged batch graph, as in Multi-GNN) | disjoint (per-seed subgraphs, B1)")
+    m.add_argument("--readout", choices=["txn", "txn_acc"], default="txn", help="txn_acc: also read out the seed's two accounts (B2)")
+    m.add_argument("--meta", action=argparse.BooleanOptionalAction, default=True, help="account-metadata txn features")
+    m.add_argument("--time", action=argparse.BooleanOptionalAction, default=True, help="absolute timestamp as a txn feature")
+    t = p.add_argument_group("training")
+    t.add_argument("--lr", type=float, default=0.006213)
+    t.add_argument("--hidden", type=int, default=66)
+    t.add_argument("--w-ce1", type=float, default=1.0, help="class weight, licit")
+    t.add_argument("--w-ce2", type=float, default=6.275, help="class weight, illicit")
+    t.add_argument("--dropout", type=float, default=0.105, help="dropout in the readout MLP")
+    t.add_argument("--batch-size", type=int, default=1024, help="seeds per training batch; evaluation uses 2x")
+    t.add_argument("--epochs", type=int, default=30, help="also the length of the cosine LR schedule")
+    t.add_argument("--snap", type=int, default=5, help="ensemble the last SNAP epochs")
+    t.add_argument("--clip", type=float, default=1.0, help="gradient-norm clipping")
+    t.add_argument("--seed", type=int, default=1)
+    t.add_argument("--max-edges", type=int, default=None,
+                   help="quick tests: keep every k-th transaction (at most N, all days kept, so the temporal split still works)")
+    return p.parse_args(argv)
+
+
+def scores(t, p):
+    return dict(f1=f1_score(t, p, zero_division=0), prec=precision_score(t, p, zero_division=0), rec=recall_score(t, p, zero_division=0))
+
+
+def best_threshold(labels, probs):          # threshold maximising F1 (call on validation data only)
+    p, r, t = precision_recall_curve(labels, probs)
+    f1 = 2 * p * r / np.clip(p + r, 1e-12, None)
+    i = f1[:-1].argmax()                    # the last PR point has no threshold
+    return float(t[i]), float(f1[i])
+
+
+def forward(model, b, device):
+    b = b.to(device); bs = b["txn"].batch_size
+    return model(b.x_dict, b.edge_index_dict, bs, b.seed_acc), b["txn"].y[:bs], b["txn"].n_id[:bs].cpu()
+
+
+@torch.no_grad()
+def evaluate(model, ld, device):            # returns P(illicit) and transaction ids
+    model.eval(); probs, ids = [], []
+    for b in ld:
+        out, _, n_id = forward(model, b, device)
+        probs.append(out.softmax(-1)[:, 1].cpu()); ids.append(n_id)
+    return torch.cat(probs).numpy(), torch.cat(ids).numpy()
+
+
+def save_atomic(write, path):               # a job killed mid-write never leaves a truncated file behind
+    tmp = f"{path}.tmp"; write(tmp); os.replace(tmp, path)
+
+
+def write_text(path, text):
+    with open(path, "w") as f: f.write(text)
+
+
+def main(argv=None):
+    a = parse_args(argv)
+    sys.stdout.reconfigure(line_buffering=True)
+    ncpu = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)   # CPUs Slurm gave us, not the node's
+    workers = a.workers if a.workers is not None else (0 if sys.platform == "darwin" else max(1, ncpu - 1))
+    torch.set_num_threads(ncpu)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    run_dir = os.path.join(a.out, a.run_name); os.makedirs(run_dir, exist_ok=True)
+    cfg = {k: v for k, v in vars(a).items() if k not in NOT_CFG}
+    ck = os.path.join(run_dir, "ckpt.pt")
+    print(f"run {a.run_name} | host {socket.gethostname()} | slurm job {os.environ.get('SLURM_JOB_ID', '-')} | "
+          f"device {torch.cuda.get_device_name() if device.type == 'cuda' else 'cpu'} | cpus {ncpu} | workers {workers}")
+    print("config:", json.dumps(cfg))
+    st = torch.load(ck, map_location="cpu", weights_only=False) if a.resume and os.path.exists(ck) else None
+    if st is not None and st["cfg"] != cfg:
+        sys.exit(f"{ck} was written with different settings; use another --run-name, or --no-resume to overwrite it.\n"
+                 f"  checkpoint: {json.dumps(st['cfg'])}\n  this run:   {json.dumps(cfg)}")
+
+    # data and graphs
+    t0 = time.time(); d = D.load(a.data, a.dataset, a.max_edges, a.cache)
+    y, n_tr, n_trval = d["y"], d["n_tr"], d["n_trval"]; n_all = len(y)
+    print(f"{n_all:,} transactions | {d['n_acc']:,} accounts | illicit: {y.sum():,} ({y.mean()*100:.3f}%) | "
+          f"train {n_tr:,} | val {n_trval-n_tr:,} | test {n_all-n_trval:,} | loaded in {time.time()-t0:.0f}s")
+    X = G.features(d, a.time, a.meta); Y = torch.from_numpy(y)
+    graphs = {k: G.make_graph(X, Y, d["src"], d["dst"], d["n_acc"], n) for k, n in (("tr", n_tr), ("val", n_trval), ("te", n_all))}
+    print(graphs["tr"], "| transaction inputs:", X.shape[1])
+
+    # loaders and model
+    torch.manual_seed(a.seed); np.random.seed(a.seed)
+    mk = lambda g, lo, hi, train: G.make_loader(g, lo, hi, train, a.batch_size, a.fan, a.ego, workers, device.type == "cuda")
+    tr_ld, val_ld, te_ld = mk(graphs["tr"], 0, n_tr, True), mk(graphs["val"], n_tr, n_trval, False), mk(graphs["te"], n_trval, n_all, False)
+    model = M.Net(a.hidden, 2 * len(a.fan), a.dropout, a.agg, a.readout).to(device)
+    b0 = next(iter(tr_ld)); G.check_batch(b0, y)
+    with torch.no_grad(): model.eval(); forward(model, b0, device)          # materialise lazy layers
+    print("first batch:", {k: b0[k].num_nodes for k in ("txn", "account")}, "nodes | parameters:", sum(p.numel() for p in model.parameters()))
+    del b0
+    opt = torch.optim.Adam(model.parameters(), lr=a.lr)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=a.epochs, eta_min=a.lr * 0.01)
+    loss_fn = nn.CrossEntropyLoss(weight=torch.tensor([a.w_ce1, a.w_ce2], device=device))
+    VI, TI = np.arange(n_tr, n_trval), np.arange(n_trval, n_all)             # evaluation order (loaders do not shuffle)
+
+    best, snaps, hist, start = dict(val_f1=-1), [], [], 0
+    if st is not None:
+        model.load_state_dict(st["model"]); opt.load_state_dict(st["opt"]); sched.load_state_dict(st["sched"])
+        best, snaps, hist, start = st["best"], st["snaps"], st["hist"], st["epoch"]; print(f"resumed from epoch {start}")
+        del st
+    write_text(os.path.join(run_dir, "config.json"), json.dumps(cfg, indent=2))
+
+    for ep in range(start, a.epochs):
+        model.train(); t0 = time.time(); losses, tp, tt = [], [], []
+        if device.type == "cuda": torch.cuda.reset_peak_memory_stats()
+        for b in tqdm(tr_ld, desc=f"epoch {ep+1}", leave=False, disable=not sys.stderr.isatty()):
+            out, lab, _ = forward(model, b, device); loss = loss_fn(out, lab)
+            opt.zero_grad(); loss.backward(); nn.utils.clip_grad_norm_(model.parameters(), a.clip); opt.step()
+            losses.append(loss.item()); tp.append(out.argmax(-1).cpu()); tt.append(lab.cpu())
+        sched.step(); tr_f1 = f1_score(torch.cat(tt).numpy(), torch.cat(tp).numpy(), zero_division=0); t_train = time.time() - t0
+        vp, vi = evaluate(model, val_ld, device); tp_, ti = evaluate(model, te_ld, device)
+        assert np.array_equal(vi, VI) and np.array_equal(ti, TI)
+        if ep >= a.epochs - a.snap: snaps.append((vp, tp_))
+        thr, _ = best_threshold(y[vi], vp)                                   # tuned on validation only
+        v, t = scores(y[vi], vp >= thr), scores(y[ti], tp_ >= thr)
+        t05 = scores(y[ti], tp_ >= 0.5)                                      # plain argmax, for comparison
+        if v["f1"] > best["val_f1"]:
+            best = dict(epoch=ep + 1, val_f1=v["f1"], thr=thr, test=t)
+        mem = torch.cuda.max_memory_allocated() / 2**30 if device.type == "cuda" else 0.0
+        hist.append(dict(epoch=ep + 1, loss=float(np.mean(losses)), train_f1=tr_f1, thr=thr, val=v, test=t, test_05=t05,
+                         train_s=t_train, total_s=time.time() - t0, peak_gpu_gb=mem))
+        print(f"epoch {ep+1:3d} | loss {np.mean(losses):.4f} | train F1 {tr_f1:.3f} | val F1 {v['f1']:.3f} "
+              f"| thr {thr:.2f} | test F1 {t['f1']:.3f} (P {t['prec']:.3f} R {t['rec']:.3f}) | F1@0.5 {t05['f1']:.3f} "
+              f"| {t_train:.0f}s train, {time.time()-t0:.0f}s total | peak GPU {mem:.1f} GB")
+        state = dict(cfg=cfg, model=model.state_dict(), opt=opt.state_dict(), sched=sched.state_dict(),
+                     best=best, snaps=snaps, hist=hist, epoch=ep + 1)
+        save_atomic(lambda p: torch.save(state, p), ck)
+        save_atomic(lambda p: write_text(p, "".join(json.dumps(h) + "\n" for h in hist)), os.path.join(run_dir, "metrics.jsonl"))
+
+    print(f"best val F1 {best['val_f1']:.4f} at epoch {best['epoch']} -> test F1 {best['test']['f1']:.4f} "
+          f"(P {best['test']['prec']:.3f}, R {best['test']['rec']:.3f}) at threshold {best['thr']:.2f}")
+    va, ta = (np.mean([s_[i] for s_ in snaps], 0) for i in (0, 1))              # snapshot ensemble
+    thr, _ = best_threshold(y[VI], va)
+    ens = dict(n=len(snaps), thr=thr, val=scores(y[VI], va >= thr), test=scores(y[TI], ta >= thr))
+    np.savez_compressed(os.path.join(run_dir, "probs.npz"), val_prob=va, test_prob=ta, val_ids=VI, test_ids=TI)
+    print(f"snapshot ensemble (last {len(snaps)} epochs): thr {thr:.2f} | val F1 {ens['val']['f1']:.4f} | test F1 {ens['test']['f1']:.4f} "
+          f"(P {ens['test']['prec']:.3f}, R {ens['test']['rec']:.3f})")
+
+    # recall per laundering pattern, snapshot ensemble on test
+    code = d["pattern"][TI]
+    pattern = np.where(code >= 0, d["pattern_names"][np.maximum(code, 0)], "(illicit, not in a pattern)")
+    res = pd.DataFrame({"y": y[TI], "pred": ta >= thr, "pattern": pattern})
+    rec = res[res.y == 1].groupby("pattern").agg(n=("pred", "size"), recall=("pred", "mean")).round(3)
+    print(rec)
+    with open(os.path.join(run_dir, "results.json"), "w") as f:
+        json.dump(dict(best=best, ensemble=ens, pattern_recall=rec.reset_index().to_dict("records")), f, indent=2, default=float)
+
+
+if __name__ == "__main__":
+    main()

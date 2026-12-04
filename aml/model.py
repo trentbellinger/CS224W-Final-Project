@@ -1,0 +1,53 @@
+"""Model (notebook section 4). Parameter names match the notebook, so its checkpoints load into Net(readout="txn")."""
+import torch, torch.nn as nn, torch.nn.functional as F
+from torch_geometric.nn import BatchNorm, Linear
+from torch_geometric.utils import scatter
+from .graph import ETS
+
+
+class Conv(nn.Module):
+    # message = plain source state h_j. pna=False: GIN sum. pna=True: [sum, mean, min, max, std] x [identity, amplification, attenuation]
+    def __init__(self, h, pna):
+        super().__init__()
+        self.pna = pna
+        self.mlp = nn.Sequential(nn.Linear((16 if pna else 1) * h, h), nn.ReLU(), nn.Linear(h, h))   # pna: own state + 5 aggregators x 3 scalers
+        self.register_buffer("delta", torch.tensor(-1.0))                                           # mean log(deg+1), measured once on the first batch
+
+    def forward(self, x_src, x_dst, edge_index):
+        src, dst = edge_index; n = x_dst.size(0); m = x_src[src]
+        red = lambda t, r: scatter(t, dst, dim=0, dim_size=n, reduce=r)
+        if not self.pna: return self.mlp(x_dst + red(m, "sum"))
+        deg = red(torch.ones(m.size(0), 1, device=m.device), "sum"); dc = deg.clamp(min=1)
+        s_, mean = red(m, "sum"), red(m, "sum") / dc
+        std = (red(m * m, "sum") / dc - mean ** 2).clamp(min=0).add(1e-5).sqrt() * (deg > 0)      # 0 for nodes without neighbours
+        a = torch.cat([s_, mean, red(m, "min"), red(m, "max"), std], -1)
+        logd = torch.log(deg + 1)
+        if self.delta.item() < 0: self.delta.fill_(logd[deg > 0].mean().item())
+        return self.mlp(torch.cat([x_dst, a, a * logd / self.delta, a * self.delta / logd.clamp(min=1e-2)], -1))
+
+
+class Net(nn.Module):
+    """Every relation has its own Conv per layer; each node type mixes its two relations jointly (concat + MLP), then
+    h <- (h + ReLU(BN(.))) / 2. readout="txn": head on the seed txn state (notebook). readout="txn_acc": head on
+    [h_txn, h_sender, h_receiver] of the seed (IMPROVEMENTS B2)."""
+    def __init__(self, h, n_layers, final_dropout, agg="pna", readout="txn"):
+        super().__init__()
+        assert agg in ("pna", "sum") and readout in ("txn", "txn_acc")
+        NT = ("account", "txn"); self.readout = readout
+        self.emb   = nn.ModuleDict({k: Linear(-1, h) for k in NT})                       # lazy: feature dims differ
+        self.convs = nn.ModuleList([nn.ModuleDict({"_".join(e): Conv(h, agg == "pna" and e[2] == "account") for e in ETS}) for _ in range(n_layers)])
+        self.mix   = nn.ModuleList([nn.ModuleDict({k: nn.Sequential(nn.Linear(2 * h, h), nn.ReLU(), nn.Linear(h, h)) for k in NT}) for _ in range(n_layers)])
+        self.bns   = nn.ModuleList([nn.ModuleDict({k: BatchNorm(h) for k in NT}) for _ in range(n_layers)])
+        self.head  = nn.Sequential(Linear((3 if readout == "txn_acc" else 1) * h, 50), nn.ReLU(), nn.Dropout(final_dropout),
+                                   Linear(50, 25), nn.ReLU(), nn.Dropout(final_dropout), Linear(25, 2))
+
+    def forward(self, x, edge_index, bs, seed_acc=None):
+        x = {k: self.emb[k](v) for k, v in x.items()}
+        for convs, mix, bn in zip(self.convs, self.mix, self.bns):
+            outs = {"account": [], "txn": []}
+            for e in ETS:                                   # fixed order: txn gets [sender, receiver], account gets [sent, received]
+                outs[e[2]].append(convs["_".join(e)](x[e[0]], x[e[2]], edge_index[e]))
+            x = {k: (x[k] + F.relu(bn[k](mix[k](torch.cat(outs[k], -1))))) / 2 for k in x}
+        z = x["txn"][:bs]
+        if self.readout == "txn_acc": z = torch.cat([z, x["account"][seed_acc[:, 0]], x["account"][seed_acc[:, 1]]], -1)
+        return self.head(z)

@@ -1,0 +1,82 @@
+"""Bipartite heterogeneous graph, neighbour loaders and ego IDs (notebook sections 2-3)."""
+import numpy as np, torch
+from torch_geometric.data import HeteroData
+from torch_geometric.loader import NeighborLoader
+from .data import onehot
+
+S2T, R2T = ("account", "sends", "txn"),    ("account", "receives", "txn")
+T2S, T2R = ("txn", "sent_by", "account"), ("txn", "received_by", "account")
+PAIRS = [(S2T, T2S), (R2T, T2R)]; ETS = [e for p in PAIRS for e in p]
+EGO_MODES = ("off", "shared", "disjoint")
+
+
+def zs(a, ref):                                     # z-score `a` with the mean/std of the reference (training) rows
+    sd = ref.std(0); return ((a - ref.mean(0)) / np.where(sd == 0, 1, sd)).astype(np.float32)
+
+
+def features(d, use_time=True, use_meta=True):
+    """Transaction inputs: [timestamp, log-amount] and the ports z-scored on training rows, one-hot currency and
+    payment format, then the 0/1 account-metadata flags."""
+    n_tr, num, port = d["n_tr"], d["num"], d["port"].astype(np.float64)
+    cols = [0, 1] if use_time else [1]
+    parts = [zs(num[:, cols], num[:n_tr, cols]), onehot(d["recv_cur"]), onehot(d["fmt"]), zs(port, port[:n_tr])]
+    if use_meta: parts.append(d["meta"].astype(np.float32))
+    return torch.from_numpy(np.concatenate(parts, 1))
+
+
+def make_graph(X, Y, src, dst, n_acc, n):           # graph of the first n (time-ordered) transactions
+    g = HeteroData()
+    g["account"].x = torch.zeros(n_acc, 1)          # placeholder, as in Multi-GNN
+    g["txn"].x, g["txn"].y = X[:n], Y[:n]
+    t = torch.arange(n)
+    for (fw, bw), acc_id in zip(PAIRS, (src, dst)):  # sender links, then receiver links, in both directions
+        a = torch.as_tensor(acc_id[:n]); g[fw].edge_index, g[bw].edge_index = torch.stack([a, t]), torch.stack([t, a])
+    return g
+
+
+def num_neighbors(fan):
+    """Hops alternate txn->account (all: exactly one sender, one receiver) and account->txn (subsampled to `fan`)."""
+    L = 2 * len(fan)
+    return {**{e: [-1] * L for e in (S2T, R2T)}, **{e: [f for f in fan for _ in (0, 1)] for e in (T2S, T2R)}}
+
+
+class Prep:
+    """Loader transform. Re-inserts each seed's own txn->account links (sampling may drop them), records each seed's
+    sender/receiver as `b.seed_acc` (bs x 2 local account indices), and adds ego flags on the seed txn and its two
+    accounts unless ego == "off". In "shared" mode every seed's flags live in one merged graph (as in Multi-GNN); with a
+    disjoint loader each seed has its own copy of its neighbourhood, so the flags only mark that seed's own nodes."""
+    def __init__(self, ego):
+        assert ego in EGO_MODES; self.ego = ego
+
+    def __call__(self, b):
+        bs = b["txn"].batch_size
+        seed_acc = torch.full((bs, 2), -1, dtype=torch.long)
+        flags = {k: torch.zeros(b[k].num_nodes, 1) for k in ("account", "txn")}
+        flags["txn"][:bs] = 1
+        for i, (fw, bw) in enumerate(PAIRS):
+            a, t = b[fw].edge_index; m = t < bs
+            seed_acc[t[m], i] = a[m]; flags["account"][a[m]] = 1
+            keep = b[bw].edge_index[0] >= bs        # drop sampled copies of seed links, append the full set
+            b[bw].edge_index = torch.cat([b[bw].edge_index[:, keep], b[fw].edge_index[:, m].flip(0)], 1)
+        if self.ego != "off":
+            for k in flags: b[k].x = torch.cat([b[k].x, flags[k]], 1)
+        b.seed_acc = seed_acc
+        return b
+
+
+def make_loader(g, lo, hi, train, batch_size, fan, ego, workers=0, pin_memory=False):
+    """Seeds are txns lo..hi-1. Training shuffles; evaluation keeps time order with 2x larger batches."""
+    return NeighborLoader(g, num_neighbors=num_neighbors(fan), input_nodes=("txn", torch.arange(lo, hi)),
+                          batch_size=batch_size * (1 if train else 2), shuffle=train, transform=Prep(ego),
+                          disjoint=ego == "disjoint", num_workers=workers,
+                          persistent_workers=train and workers > 0, pin_memory=pin_memory)
+
+
+def check_batch(b, y):
+    """Seeds come first, labels line up, every seed has both account links in both directions."""
+    bs = b["txn"].batch_size
+    assert torch.equal(b["txn"].y[:bs], torch.as_tensor(y)[b["txn"].n_id[:bs]])
+    for et in ETS:
+        t = b[et].edge_index[1 if et in (S2T, R2T) else 0]       # txn end of the link
+        assert torch.equal(torch.bincount(t[t < bs], minlength=bs), torch.ones(bs, dtype=torch.long)), et
+    assert (b.seed_acc >= 0).all()
