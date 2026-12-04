@@ -17,6 +17,9 @@
 set -euo pipefail
 cd "$SLURM_SUBMIT_DIR"
 PY=${PY:-$HOME/.conda/envs/aml/bin/python}
-echo "job $SLURM_JOB_ID ($SLURM_JOB_NAME) on $(hostname), GPU ${CUDA_VISIBLE_DEVICES:-none}, $(date)"
+# This cluster's epilog deletes every /tmp file we own whenever ANY of our jobs on the node ends, which kills the
+# data-loader worker sockets of our other jobs still running there. So keep this job's temp files outside /tmp.
+export TMPDIR=/dev/shm/$USER-$SLURM_JOB_ID; mkdir -p "$TMPDIR"; trap 'rm -rf "$TMPDIR"' EXIT
+echo "job $SLURM_JOB_ID ($SLURM_JOB_NAME) on $(hostname), GPU ${CUDA_VISIBLE_DEVICES:-none}, TMPDIR $TMPDIR, $(date)"
 echo "args: $*"
 srun "$PY" -u train.py "$@"

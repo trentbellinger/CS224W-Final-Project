@@ -138,10 +138,13 @@ def main(argv=None):
     for ep in range(start, a.epochs):
         model.train(); t0 = time.time(); losses, tp, tt = [], [], []
         if device.type == "cuda": torch.cuda.reset_peak_memory_stats()
-        for b in tqdm(tr_ld, desc=f"epoch {ep+1}", leave=False, disable=not sys.stderr.isatty()):
+        tty, nb = sys.stderr.isatty(), len(tr_ld)
+        for i, b in enumerate(tqdm(tr_ld, desc=f"epoch {ep+1}", leave=False, disable=not tty)):
             out, lab, _ = forward(model, b, device); loss = loss_fn(out, lab)
             opt.zero_grad(); loss.backward(); nn.utils.clip_grad_norm_(model.parameters(), a.clip); opt.step()
             losses.append(loss.item()); tp.append(out.argmax(-1).cpu()); tt.append(lab.cpu())
+            if not tty and (i + 1) % max(1, nb // 10) == 0 and i + 1 < nb:     # progress in batch logs, every ~10%
+                print(f"  epoch {ep+1}: {i+1}/{nb} batches, {time.time()-t0:.0f}s, loss {np.mean(losses[-(nb // 10):]):.4f}")
         sched.step(); tr_f1 = f1_score(torch.cat(tt).numpy(), torch.cat(tp).numpy(), zero_division=0); t_train = time.time() - t0
         vp, vi = evaluate(model, val_ld, device); tp_, ti = evaluate(model, te_ld, device)
         assert np.array_equal(vi, VI) and np.array_equal(ti, TI)
