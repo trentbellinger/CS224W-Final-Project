@@ -10,5 +10,4 @@
 --run-name c1_s2         --recency --seed 2
 --run-name nometa        --no-meta
 --run-name c2            --entity
-# nometa was stopped to free a GPU for c2; outputs/nometa_resume -> nometa, so this resumes from its checkpoint
---run-name nometa_resume --no-meta
+# nometa was stopped to free a GPU for c2; it resumes in round 3 (configs/round3.txt) as nometa_resume
