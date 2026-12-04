@@ -1,5 +1,9 @@
-# Round 3: each run is r0 plus one change. Run on one whole node: sbatch -J round3 slurm/node.sbatch configs/round3.txt
---run-name b2   --readout txn_acc
---run-name c1   --recency
---run-name wide --fan 100 100
---run-name deep --fan 25 10 10
+# Round 3: each run is r0 plus one or two changes, longest first (on a 4-GPU node the later lines wait for a GPU).
+# One whole-node job: mkdir -p logs; sbatch -J round3 slurm/node.sbatch configs/round3.txt
+--run-name deep_b2   --fan 25 10 10 --readout txn_acc
+--run-name deep      --fan 25 10 10
+--run-name wide_b2   --fan 100 100 --readout txn_acc
+--run-name wide      --fan 100 100
+--run-name b2        --readout txn_acc
+--run-name c1        --recency
+--run-name c1_notime --recency --no-time
