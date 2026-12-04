@@ -12,17 +12,20 @@ class Conv(nn.Module):
         self.pna = pna
         self.mlp = nn.Sequential(nn.Linear((16 if pna else 1) * h, h), nn.ReLU(), nn.Linear(h, h))   # pna: own state + 5 aggregators x 3 scalers
         self.register_buffer("delta", torch.tensor(-1.0))                                           # mean log(deg+1), measured once on the first batch
+        self._delta_set = False             # Python-side cache of `delta >= 0`, so forward() doesn't sync with the GPU every call
 
     def forward(self, x_src, x_dst, edge_index):
         src, dst = edge_index; n = x_dst.size(0); m = x_src[src]
         red = lambda t, r: scatter(t, dst, dim=0, dim_size=n, reduce=r)
         if not self.pna: return self.mlp(x_dst + red(m, "sum"))
         deg = red(torch.ones(m.size(0), 1, device=m.device), "sum"); dc = deg.clamp(min=1)
-        s_, mean = red(m, "sum"), red(m, "sum") / dc
+        s_ = red(m, "sum"); mean = s_ / dc
         std = (red(m * m, "sum") / dc - mean ** 2).clamp(min=0).add(1e-5).sqrt() * (deg > 0)      # 0 for nodes without neighbours
         a = torch.cat([s_, mean, red(m, "min"), red(m, "max"), std], -1)
         logd = torch.log(deg + 1)
-        if self.delta.item() < 0: self.delta.fill_(logd[deg > 0].mean().item())
+        if not self._delta_set:             # also covers a delta loaded from a checkpoint (>= 0): then it is kept
+            if self.delta.item() < 0: self.delta.fill_(logd[deg > 0].mean().item())
+            self._delta_set = True
         return self.mlp(torch.cat([x_dst, a, a * logd / self.delta, a * self.delta / logd.clamp(min=1e-2)], -1))
 
 

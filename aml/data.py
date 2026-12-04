@@ -8,20 +8,20 @@ import numpy as np, pandas as pd
 COLS = ["timestamp", "from_bank", "from_account", "to_bank", "to_account", "amount_received", "receiving_currency",
         "amount_paid", "payment_currency", "payment_format", "is_laundering"]
 KEY, TS = COLS[:10], "%Y/%m/%d %H:%M"
-CACHE_VERSION = 1                     # bump whenever `preprocess` changes what it returns
+CACHE_VERSION = 2                     # bump whenever `preprocess` changes what it returns
 
 
-def read_patterns(path):              # laundering pattern of each illicit transaction (e.g. "Fan-Out")
-    rows, kind = [], None
+def read_patterns(path):              # pattern (e.g. "Fan-Out") and attempt id (0, 1, ... in file order) of each illicit txn
+    rows, kind, att = [], None, -1
     for line in open(path):
         line = line.strip()
-        if line.startswith("BEGIN LAUNDERING ATTEMPT"): kind = line.split(" - ", 1)[1].split(":")[0].strip().title()
-        elif line and not line.startswith("END LAUNDERING ATTEMPT"): rows.append(line.split(",") + [kind])
-    p = pd.DataFrame(rows, columns=COLS + ["pattern"])
+        if line.startswith("BEGIN LAUNDERING ATTEMPT"): kind = line.split(" - ", 1)[1].split(":")[0].strip().title(); att += 1
+        elif line and not line.startswith("END LAUNDERING ATTEMPT"): rows.append(line.split(",") + [kind, att])
+    p = pd.DataFrame(rows, columns=COLS + ["pattern", "attempt"])
     p["timestamp"] = pd.to_datetime(p["timestamp"], format=TS)
     p[["from_bank", "to_bank"]] = p[["from_bank", "to_bank"]].astype(np.int64)
     p[["amount_received", "amount_paid"]] = p[["amount_received", "amount_paid"]].astype(float)
-    return p.drop_duplicates(KEY)[KEY + ["pattern"]]
+    return p.drop_duplicates(KEY)[KEY + ["pattern", "attempt"]]
 
 
 def fac(*cols):                       # integer-encode several columns with one shared vocabulary
@@ -80,8 +80,11 @@ def preprocess(data_dir, dataset="HI-Small", max_edges=None):
     pats = read_patterns(patterns)
     names = np.array(sorted(pats.pattern.dropna().unique()))
     ill = df.index[df.is_laundering == 1]                                       # only ~5k rows need a pattern lookup
+    hit = df.loc[ill, KEY].merge(pats, on=KEY, how="left")
     pattern = np.full(len(df), -1, dtype=np.int8)                               # index into `names`, -1 = none
-    pattern[ill] = pd.Categorical(df.loc[ill, KEY].merge(pats, on=KEY, how="left")["pattern"], categories=names).codes
+    pattern[ill] = pd.Categorical(hit["pattern"], categories=names).codes
+    attempt = np.full(len(df), -1, dtype=np.int32)                              # laundering attempt id, -1 = none
+    attempt[ill] = hit["attempt"].fillna(-1).to_numpy().astype(np.int32)
 
     fa, ta = fac(df.from_account, df.to_account); n_str = max(fa.max(), ta.max()) + 1
     src, dst = fac(pd.Series(df.from_bank.to_numpy() * n_str + fa), pd.Series(df.to_bank.to_numpy() * n_str + ta))   # account = (bank, number)
@@ -97,7 +100,7 @@ def preprocess(data_dir, dataset="HI-Small", max_edges=None):
     port = np.stack([neighbor_ports(dst, src, n_acc), neighbor_ports(src, dst, n_acc)], 1)
     return dict(y=df.is_laundering.to_numpy().astype(np.int8), src=src.astype(np.int64), dst=dst.astype(np.int64),
                 recv_cur=recv_cur.astype(np.int64), fmt=fmt.astype(np.int64), num=num, port=port.astype(np.int64), meta=meta,
-                pattern=pattern, pattern_names=names, n_tr=np.int64(n_tr), n_trval=np.int64(n_trval), n_acc=np.int64(n_acc))
+                pattern=pattern, pattern_names=names, attempt=attempt, n_tr=np.int64(n_tr), n_trval=np.int64(n_trval), n_acc=np.int64(n_acc))
 
 
 def load(data_dir, dataset="HI-Small", max_edges=None, cache_dir="cache"):

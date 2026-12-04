@@ -5,8 +5,11 @@ Defaults reproduce the notebook. Everything a run writes goes to OUT/RUN_NAME/:
   config.json    settings of the run (a checkpoint only resumes a run with identical settings)
   ckpt.pt        written every epoch; rerunning the same command resumes from it
   metrics.jsonl  one line per finished epoch
-  probs.npz      snapshot-ensemble val/test probabilities
-  results.json   best-val epoch, snapshot ensemble, recall per laundering pattern
+  results.json   both protocols, recall per laundering pattern
+  probs_best05.npz, best05.pt   val/test probabilities and weights of the epoch with the best val F1 at threshold 0.5
+                                (the paper's protocol, IMPROVEMENTS A1)
+  probs_ensemble.npz            snapshot-ensemble val/test probabilities (our protocol: ensemble + val-tuned threshold)
+Score and compare finished runs with analyze.py.
 
 Examples:
   python train.py --run-name r0                                      # the notebook's model
@@ -16,11 +19,12 @@ Examples:
 import argparse, json, os, socket, sys, time, warnings
 import numpy as np, pandas as pd
 import torch, torch.nn as nn
-from sklearn.metrics import f1_score, precision_score, recall_score, precision_recall_curve
+from sklearn.metrics import f1_score
 from tqdm.auto import tqdm
 
 warnings.filterwarnings("ignore", message=".*can be accelerated via the 'torch-scatter' package.*")
 from aml import data as D, graph as G, model as M
+from aml.evaluate import scores, best_threshold, pattern_recall
 
 NOT_CFG = {"run_name", "data", "out", "cache", "resume", "workers"}     # settings that don't change the result
 
@@ -57,17 +61,6 @@ def parse_args(argv=None):
     t.add_argument("--max-edges", type=int, default=None,
                    help="quick tests: keep every k-th transaction (at most N, all days kept, so the temporal split still works)")
     return p.parse_args(argv)
-
-
-def scores(t, p):
-    return dict(f1=f1_score(t, p, zero_division=0), prec=precision_score(t, p, zero_division=0), rec=recall_score(t, p, zero_division=0))
-
-
-def best_threshold(labels, probs):          # threshold maximising F1 (call on validation data only)
-    p, r, t = precision_recall_curve(labels, probs)
-    f1 = 2 * p * r / np.clip(p + r, 1e-12, None)
-    i = f1[:-1].argmax()                    # the last PR point has no threshold
-    return float(t[i]), float(f1[i])
 
 
 def forward(model, b, device):
@@ -133,10 +126,12 @@ def main(argv=None):
     loss_fn = nn.CrossEntropyLoss(weight=torch.tensor([a.w_ce1, a.w_ce2], device=device))
     VI, TI = np.arange(n_tr, n_trval), np.arange(n_trval, n_all)             # evaluation order (loaders do not shuffle)
 
-    best, snaps, hist, start = dict(val_f1=-1), [], [], 0
+    # best: epoch with the best val F1 at the val-tuned threshold. best05: epoch with the best val F1 at 0.5 (paper's protocol);
+    # its probabilities and weights live in the checkpoint, so they always agree with it after a resume.
+    best, best05, snaps, hist, start = dict(val_f1=-1), dict(val_f1=-1), [], [], 0
     if st is not None:
         model.load_state_dict(st["model"]); opt.load_state_dict(st["opt"]); sched.load_state_dict(st["sched"])
-        best, snaps, hist, start = st["best"], st["snaps"], st["hist"], st["epoch"]; print(f"resumed from epoch {start}")
+        best, best05, snaps, hist, start = st["best"], st["best05"], st["snaps"], st["hist"], st["epoch"]; print(f"resumed from epoch {start}")
         del st
     write_text(os.path.join(run_dir, "config.json"), json.dumps(cfg, indent=2))
 
@@ -153,38 +148,45 @@ def main(argv=None):
         if ep >= a.epochs - a.snap: snaps.append((vp, tp_))
         thr, _ = best_threshold(y[vi], vp)                                   # tuned on validation only
         v, t = scores(y[vi], vp >= thr), scores(y[ti], tp_ >= thr)
-        t05 = scores(y[ti], tp_ >= 0.5)                                      # plain argmax, for comparison
+        v05, t05 = scores(y[vi], vp >= 0.5), scores(y[ti], tp_ >= 0.5)    # plain argmax
         if v["f1"] > best["val_f1"]:
             best = dict(epoch=ep + 1, val_f1=v["f1"], thr=thr, test=t)
+        if v05["f1"] > best05["val_f1"]:
+            best05 = dict(epoch=ep + 1, val_f1=v05["f1"], test=t05, val_prob=vp, test_prob=tp_,
+                          model={k: w.detach().cpu().clone() for k, w in model.state_dict().items()})
         mem = torch.cuda.max_memory_allocated() / 2**30 if device.type == "cuda" else 0.0
-        hist.append(dict(epoch=ep + 1, loss=float(np.mean(losses)), train_f1=tr_f1, thr=thr, val=v, test=t, test_05=t05,
+        hist.append(dict(epoch=ep + 1, loss=float(np.mean(losses)), train_f1=tr_f1, thr=thr, val=v, test=t, val_05=v05, test_05=t05,
                          train_s=t_train, total_s=time.time() - t0, peak_gpu_gb=mem))
         print(f"epoch {ep+1:3d} | loss {np.mean(losses):.4f} | train F1 {tr_f1:.3f} | val F1 {v['f1']:.3f} "
-              f"| thr {thr:.2f} | test F1 {t['f1']:.3f} (P {t['prec']:.3f} R {t['rec']:.3f}) | F1@0.5 {t05['f1']:.3f} "
+              f"| thr {thr:.2f} | test F1 {t['f1']:.3f} (P {t['prec']:.3f} R {t['rec']:.3f}) | @0.5 val {v05['f1']:.3f} test {t05['f1']:.3f} "
               f"| {t_train:.0f}s train, {time.time()-t0:.0f}s total | peak GPU {mem:.1f} GB")
         state = dict(cfg=cfg, model=model.state_dict(), opt=opt.state_dict(), sched=sched.state_dict(),
-                     best=best, snaps=snaps, hist=hist, epoch=ep + 1)
+                     best=best, best05=best05, snaps=snaps, hist=hist, epoch=ep + 1)
         save_atomic(lambda p: torch.save(state, p), ck)
         save_atomic(lambda p: write_text(p, "".join(json.dumps(h) + "\n" for h in hist)), os.path.join(run_dir, "metrics.jsonl"))
 
-    print(f"best val F1 {best['val_f1']:.4f} at epoch {best['epoch']} -> test F1 {best['test']['f1']:.4f} "
+    b05 = best05; p05 = {k: b05[k] for k in ("epoch", "val_f1", "test")}
+    np.savez_compressed(os.path.join(run_dir, "probs_best05.npz"), val_prob=b05["val_prob"], test_prob=b05["test_prob"],
+                        val_ids=VI, test_ids=TI, epoch=b05["epoch"])
+    torch.save(dict(cfg=cfg, epoch=b05["epoch"], model=b05["model"]), os.path.join(run_dir, "best05.pt"))
+    print(f"paper protocol: best val F1@0.5 {b05['val_f1']:.4f} at epoch {b05['epoch']} -> test F1@0.5 {b05['test']['f1']:.4f} "
+          f"(P {b05['test']['prec']:.3f}, R {b05['test']['rec']:.3f})")
+    print(f"best val F1 (tuned threshold) {best['val_f1']:.4f} at epoch {best['epoch']} -> test F1 {best['test']['f1']:.4f} "
           f"(P {best['test']['prec']:.3f}, R {best['test']['rec']:.3f}) at threshold {best['thr']:.2f}")
     va, ta = (np.mean([s_[i] for s_ in snaps], 0) for i in (0, 1))              # snapshot ensemble
     thr, _ = best_threshold(y[VI], va)
     ens = dict(n=len(snaps), thr=thr, val=scores(y[VI], va >= thr), test=scores(y[TI], ta >= thr))
-    np.savez_compressed(os.path.join(run_dir, "probs.npz"), val_prob=va, test_prob=ta, val_ids=VI, test_ids=TI)
-    print(f"snapshot ensemble (last {len(snaps)} epochs): thr {thr:.2f} | val F1 {ens['val']['f1']:.4f} | test F1 {ens['test']['f1']:.4f} "
+    np.savez_compressed(os.path.join(run_dir, "probs_ensemble.npz"), val_prob=va, test_prob=ta, val_ids=VI, test_ids=TI)
+    print(f"our protocol: snapshot ensemble (last {len(snaps)} epochs), thr {thr:.2f} | val F1 {ens['val']['f1']:.4f} | test F1 {ens['test']['f1']:.4f} "
           f"(P {ens['test']['prec']:.3f}, R {ens['test']['rec']:.3f})")
 
-    # recall per laundering pattern, snapshot ensemble on test
-    code = d["pattern"][TI]
-    pattern = np.where(code >= 0, d["pattern_names"][np.maximum(code, 0)], "(illicit, not in a pattern)")
-    res = pd.DataFrame({"y": y[TI], "pred": ta >= thr, "pattern": pattern})
-    rec = res[res.y == 1].groupby("pattern").agg(n=("pred", "size"), recall=("pred", "mean")).round(3)
-    print(rec)
-    with open(os.path.join(run_dir, "results.json"), "w") as f:
-        json.dump(dict(best=best, ensemble=ens, pattern_recall=rec.reset_index().to_dict("records")), f, indent=2, default=float)
-
+    # recall per laundering pattern on test, under both protocols
+    rec = pd.concat({"paper": pattern_recall(d, TI, b05["test_prob"] >= 0.5), "ours": pattern_recall(d, TI, ta >= thr)}, axis=1)
+    print(rec.round(3))
+    rec_rows = [dict(pattern=k, n=int(r[("ours", "n")]), recall_paper=r[("paper", "recall")], recall_ours=r[("ours", "recall")])
+                for k, r in rec.iterrows()]
+    write_text(os.path.join(run_dir, "results.json"),
+               json.dumps(dict(paper_protocol=p05, ensemble=ens, best_tuned=best, pattern_recall=rec_rows), indent=2, default=float))
 
 if __name__ == "__main__":
     main()

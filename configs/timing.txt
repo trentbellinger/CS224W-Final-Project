@@ -1,0 +1,3 @@
+# One full-data epoch in each ego mode, to measure epoch time and peak GPU memory before planning the real runs.
+--run-name time_shared   --epochs 1
+--run-name time_disjoint --epochs 1 --ego disjoint --readout txn_acc

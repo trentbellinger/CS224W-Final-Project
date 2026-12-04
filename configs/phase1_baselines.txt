@@ -1,0 +1,3 @@
+# Phase 1: baselines (IMPROVEMENTS "Suggested order", step 1). The notebook's model with and without account metadata (C3).
+--run-name r0
+--run-name r0_nometa --no-meta
