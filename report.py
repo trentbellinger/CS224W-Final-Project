@@ -312,9 +312,9 @@ def main():
       "- **Evaluation mode differs**: runs with disjoint training (B1) are also *evaluated* disjoint during training, all "
       "others shared. Disjoint evaluation alone adds about 1 point to models with ego flags, so compare B1 with the rest "
       "in §5, where every checkpoint is scored both ways.\n"
-      "- **C2 caveat**: the entity-node runs so far count an owner's accounts among those that ever transact, val and test "
-      "included, rather than from the accounts file (a small leak: the counts differ for at most 2% of owners). A corrected "
-      "version is pending.\n")
+      "- **C2 caveat**: c2 and c1_notime_c2 count an owner's accounts among those that ever transact, val and test included "
+      "(a small leak: the counts differ for 2% of owners). The runs marked *fixed owner counts* count them from the accounts "
+      "file instead, which is static customer data like the account metadata.\n")
 
     # ---- 1. leaderboard
     w("## 1. Leaderboard\n")
