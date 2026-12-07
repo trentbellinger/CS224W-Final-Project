@@ -1,0 +1,12 @@
+# Round 5 (whole DGX, 8 GPUs): exploration on top of c1_notime (recency features, no timestamp). c1_notime_deep runs
+# ~12 h on one GPU; the other GPUs take waves 2 and 3, appended below while wave 1 runs.
+#   mkdir -p logs; sbatch -p gpu-dgx --gres=gpu:8 -J round5 slurm/node.sbatch configs/round5.txt
+# wave 1
+--run-name c1_notime_deep       --recency --no-time --fan 25 10 10
+--run-name c1_notime_deep_lite  --recency --no-time --fan 10 5 5
+--run-name c1_notime_dj_s2      --recency --no-time --ego disjoint --seed 2
+--run-name c1_notime_dj_s3      --recency --no-time --ego disjoint --seed 3
+--run-name c1_notime_noego      --recency --no-time --ego off
+--run-name c1_notime_lr3        --recency --no-time --lr 0.003
+--run-name c1_notime_b2         --recency --no-time --readout txn_acc
+--run-name c1_notime_c2         --recency --no-time --entity
