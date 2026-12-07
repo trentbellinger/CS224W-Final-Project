@@ -118,6 +118,7 @@ def main(argv=None):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     run_dir = os.path.join(a.out, a.run_name); os.makedirs(run_dir, exist_ok=True)
     cfg = {k: v for k, v in vars(a).items() if k not in NOT_CFG}
+    if a.entity: cfg["entity_version"] = D.ENTITY_VERSION     # C2 runs before v2 lack it (v1); a v1 checkpoint won't resume
     ck = os.path.join(run_dir, "ckpt.pt")
     print(f"run {a.run_name} | host {socket.gethostname()} | slurm job {os.environ.get('SLURM_JOB_ID', '-')} | "
           f"device {torch.cuda.get_device_name() if device.type == 'cuda' else 'cpu'} | cpus {ncpu} | workers {workers}")

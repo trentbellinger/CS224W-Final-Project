@@ -120,13 +120,16 @@ def preprocess(data_dir, dataset="HI-Small", max_edges=None):
                 pattern=pattern, pattern_names=names, attempt=attempt, n_tr=np.int64(n_tr), n_trval=np.int64(n_trval), n_acc=np.int64(n_acc))
 
 
-ENTITY_VERSION = 1                    # bump whenever `entities` changes what it returns
+ENTITY_VERSION = 2                    # bump whenever `entities` changes what it returns (v1: owner counts over accounts
+                                      # that ever transact, which looks at val/test; v2: over the accounts file)
 
 
 def entities(data_dir, d, dataset="HI-Small", max_edges=None, cache_dir="cache"):
     """C2: the owner (entity) of every account of `d` (arrays from `load`) and per-entity features from DATASET_accounts.csv:
-    one-hot entity type, then log(1 + number of the entity's accounts, banks and bank countries), counted over accounts that
-    appear in the transactions. Account ids are rebuilt exactly as `preprocess` builds them, and checked against `d`.
+    one-hot entity type, then log(1 + number of the entity's accounts, banks and bank countries), counted over all of the
+    entity's accounts in the accounts file: static customer data, like the account-metadata flags. (Counting only accounts
+    that appear in the transactions, as v1 did, would tell the model which accounts become active in val and test.)
+    Account ids are rebuilt exactly as `preprocess` builds them, and checked against `d`.
     Returns acc_entity (one entity id per account) and x (one row per entity); cached in its own file next to `load`'s."""
     path = os.path.join(cache_dir, f"{dataset}_{max_edges or 'all'}_entities_v{ENTITY_VERSION}.npz")
     if os.path.exists(path):
@@ -146,12 +149,14 @@ def entities(data_dir, d, dataset="HI-Small", max_edges=None, cache_dir="cache")
                         "acct": np.r_[df.from_account.to_numpy(), df.to_account.to_numpy()]}).drop_duplicates("id").sort_values("id")
     tab = tab.merge(acc.drop_duplicates(["bank", "acct"]), on=["bank", "acct"], how="left")
     assert len(tab) == d["n_acc"] and tab.entity.notna().all() and (tab.id.to_numpy() == np.arange(d["n_acc"])).all()
-    ent = pd.factorize(tab.entity)[0]; n_ent = ent.max() + 1
+    ent, ent_ids = pd.factorize(tab.entity)
     tab["ent"], tab["etype"] = ent, tab.entity_name.str.replace(r" #\d+$", "", regex=True)
-    tab["country"] = tab.bank_name.str.extract(r"^(.*?) Bank #\d+$")[0].fillna("US/other")
-    g = tab.groupby("ent")
-    counts = np.stack([g.size(), g.bank.nunique(), g.country.nunique()], 1).astype(np.float32)
-    etype = pd.factorize(g.etype.first())[0]
+    allacc = acc.drop_duplicates(["bank", "acct"]).copy()
+    allacc["country"] = allacc.bank_name.str.extract(r"^(.*?) Bank #\d+$")[0].fillna("US/other")
+    ga = allacc.groupby("entity")
+    counts = pd.DataFrame({"n": ga.size(), "banks": ga.bank.nunique(), "countries": ga.country.nunique()})
+    counts = counts.loc[ent_ids].to_numpy(np.float32)          # row i: entity ent_ids[i], the ids used in acc_entity
+    etype = pd.factorize(tab.groupby("ent").etype.first())[0]
     x = np.concatenate([onehot(etype), np.log1p(counts)], 1).astype(np.float32)
     out = dict(acc_entity=ent.astype(np.int64), x=x)
     os.makedirs(cache_dir, exist_ok=True)

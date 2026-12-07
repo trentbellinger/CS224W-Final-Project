@@ -26,7 +26,8 @@ from aml import data as D, evaluate as E
 
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 VCOLOR = {"r0": "#2a78d6", "c1_notime": "#eb6834", "c1": "#1baf7a", "deep": "#eda100", "c1_notime_dj": "#e87ba4",
-          "b2": "#008300", "c2": "#6250d6", "notime": "#e34948"}       # a variant's colour follows its name; others: grey
+          "c1_notime_c2": "#008300", "c1_notime_pair": "#6250d6", "c1_notime_pair_win": "#e34948"}   # 8 slots, follows the
+                                                                                                  # name; others: grey
 SURF, INK, INK2, MUTED, GRID, AXIS, MID = "#fcfcfb", "#0b0b0b", "#52514e", "#898781", "#e1e0d9", "#c3c2b7", "#f0efec"
 DIV = LinearSegmentedColormap.from_list("div", ["#e34948", MID, "#2a78d6"])
 SEQ = LinearSegmentedColormap.from_list("seq", ["#cde2fb", "#9ec5f4", "#6da7ec", "#3987e5", "#256abf", "#184f95", "#0d366b"])
@@ -34,6 +35,7 @@ PROTOS = {"paper": ("paper_protocol", "probs_best05.npz"), "ours": ("ours", "pro
 SPLITS = ("val", "test")
 NOT_IN = "(illicit, not in a pattern)"
 BASE = "r0"
+LEAD = "c1_notime"                          # the current best line: unfinished runs are also compared with it
 ADDED = {"recency": False, "entity": False, "entity_fan": 10, "pair_feats": False, "window_feats": False,   # settings newer
          "calendar": False, "oop_weight": 1.0, "three_class": False}                                       # than some runs
 
@@ -194,7 +196,9 @@ def load_run(out_dir, name, ids, events, aliases):
 
 
 def vkey(cfg):                              # a run's settings without the seed
-    c = {**ADDED, **cfg}; c.pop("snap", None); c.pop("seed", None); return json.dumps(c, sort_keys=True)
+    c = {**ADDED, **cfg}; c.pop("snap", None); c.pop("seed", None)
+    if c["entity"]: c["entity_version"] = c.get("entity_version", 1)               # C2 runs before v2 lack it
+    return json.dumps(c, sort_keys=True)
 
 
 def describe(cfg, base):
@@ -207,8 +211,10 @@ def describe(cfg, base):
             ("meta", False): "− account metadata", ("pair_feats", True): "+ pair history", ("window_feats", True): "+ account windows",
             ("calendar", True): "+ hour and weekday", ("three_class", True): "3 classes (in / out of pattern)"}
     for k in c:
-        if k in ("fan", "seed", "snap", "entity_fan") or c.get(k) == b.get(k): continue
+        if k in ("fan", "seed", "snap", "entity_fan", "entity_version") or c.get(k) == b.get(k): continue
         out.append(f"out-of-pattern weight ×{c[k]:g}" if k == "oop_weight" else nice.get((k, c[k]), f"{k} {c[k]}"))
+        if (k, c[k]) == ("entity", True):
+            out[-1] += ", fixed owner counts" if c.get("entity_version", 1) >= 2 else ", owner counts v1 (see caveat)"
     return ", ".join(out) or "baseline"
 
 
@@ -285,21 +291,30 @@ def main():
     nv, nt = int(Y["val"].sum()), int(Y["test"].sum())
     n_done = sum(1 for r in runs.values() if r["probs"])
     status_of = lambda v: runs[V[v]["members"][0]]["status"]
-    unfinished = ", ".join(f"{v} ({status_of(v)})" for v in pending)
+    early = [m for v in order + pending for m in V[v]["members"]            # runs still training or stopped early
+             if "ours" not in runs[m]["probs"] and not runs[m]["status"].startswith("done")]
+    unfinished = ", ".join(f"{m} ({runs[m]['status']})" for m in early)
     w("# Run metrics: IBM AML HI-Small\n")
     w(f"Generated {time.strftime('%Y-%m-%d %H:%M')} by `report.py` at commit `{git_head()}`: {n_done} finished runs in "
-      f"{len(done_v)} variants" + (f", plus {len(pending)} unfinished: {unfinished}" if pending else "") + ". "
+      f"{len(done_v)} variants" + (f", plus {len(early)} unfinished: {unfinished}" if early else "") + ". "
       f"Val: {len(ids['val']):,} txns, {nv:,} illicit. Test: {len(ids['test']):,} txns, {nt:,} illicit.\n")
     w("**How to read this report**\n")
     w("- A **variant** is a set of runs with identical settings except the seed; it is named after its seed-1 run, and "
-      "*runs* counts them. Most variants have one run; r0 and c1_notime have three.\n"
+      "*runs* counts them. Most variants have one run; "
+      + ", ".join(f"{v} {len(mem(v, 'ours'))}" for v in order if len(mem(v, "ours")) > 1) + ".\n"
       "- Numbers are the **mean over a variant's runs**; **±** is the standard deviation across them (training randomness).\n"
       "- **Δ** = variant mean − r0 mean (r0 = the baseline, 3 seeds), with a 95% interval from the paired cluster bootstrap "
       f"({a.n_boot} resamples). That interval covers the evaluation sample only, so read it next to the ± spread.\n"
       "- **paper** protocol: epoch with the best val F1 at threshold 0.5, scored at 0.5 (Egressy et al.: Multi-PNA+EU "
       f"{E.PAPER['Multi-PNA+EU'][0]:.2f} ± {E.PAPER['Multi-PNA+EU'][1]:.2f} test F1, 5 seeds). **ours**: epoch with the best "
       "val F1 at its val-tuned threshold, scored at that threshold.\n"
-      "- Choose on **val**; test is shown for reference (val F1 is also the selection metric, so it is biased upward).\n")
+      "- Choose on **val**; test is shown for reference (val F1 is also the selection metric, so it is biased upward).\n"
+      "- **Evaluation mode differs**: runs with disjoint training (B1) are also *evaluated* disjoint during training, all "
+      "others shared. Disjoint evaluation alone adds about 1 point to models with ego flags, so compare B1 with the rest "
+      "in §5, where every checkpoint is scored both ways.\n"
+      "- **C2 caveat**: the entity-node runs so far count an owner's accounts among those that ever transact, val and test "
+      "included, rather than from the accounts file (a small leak: the counts differ for at most 2% of owners). A corrected "
+      "version is pending.\n")
 
     # ---- 1. leaderboard
     w("## 1. Leaderboard\n")
@@ -319,7 +334,23 @@ def main():
                 row["time/epoch"] = f"{secs(v) / secs(BASE):.1f}×"
             rows.append(row)
         w(md_table(rows) + "\n")
-    if pending: w(f"Not in the tables (unfinished): {unfinished}.\n")
+    if early: w(f"Not in the tables (unfinished): {unfinished}.\n")
+    early = [m for m in early if runs[m]["metrics"]]
+    if early:
+        w(f"**Unfinished runs so far**: best val F1 up to the run's latest epoch *k*, against the best of {LEAD}'s seeds "
+          f"(mean ± sd) and {BASE}'s seeds up to the same epoch *k*.\n")
+        rows = []
+        for m in early:
+            mt, k = runs[m]["metrics"], len(runs[m]["metrics"])
+            best = lambda ms, key: [100 * max(x[key]["f1"] for x in runs[r]["metrics"][:k]) for r in ms if len(runs[r]["metrics"]) >= k]
+            row = {"run": m, "change vs r0": V[runs[m]["variant"]]["desc"], "status": runs[m]["status"]}
+            for key, lab in (("val", "tuned"), ("val_05", "@0.5")):
+                me, lead, base = best([m], key)[0], best(mem(LEAD, "ours"), key), best(mem(BASE, "ours"), key)
+                row[f"val F1 {lab}"] = f2(me)
+                if lead: row[f"{LEAD} {lab}"] = msd(lead); row[f"Δ {LEAD} {lab}"] = f"{me - np.mean(lead):+.2f}"
+                if base: row[f"Δ {BASE} {lab}"] = f"{me - np.mean(base):+.2f}"
+            rows.append(row)
+        w(md_table(rows) + "\n")
     log("figures")
     fig, axs = plt.subplots(2, 2, figsize=(12, 0.42 * len(order) * 2 + 1.6), sharey=True)
     for i_, pr in enumerate(("ours", "paper")):
@@ -423,7 +454,7 @@ def main():
             ax.set_ylim(40, 82 if split_key == "test" else 72)
         for ax in axs.ravel()[len(panels):]: ax.set_visible(False)
         for ax in axs[-1]: ax.set_xlabel("epoch")
-        fig.suptitle(title, fontsize=10.5, x=0.01, ha="left"); fig.tight_layout(); save(fig, figdir, fname)
+        fig.suptitle(title, fontsize=10.5, x=0.01, ha="left"); fig.tight_layout(rect=(0, 0, 1, 1 - 0.35 / (2.5 * nr + 0.4))); save(fig, figdir, fname)
     w("![training curves, val](figures/training_val.png)\n")
     w("![training curves, test](figures/training_test.png)\n")
     w("One panel per variant, in leaderboard order (unfinished runs last). Grey: r0's three seeds. Dot: the epoch our protocol picked.\n")
@@ -463,7 +494,9 @@ def main():
     # ---- 5. B1 quick check
     w("## 5. B1 quick check: disjoint minus shared evaluation of the same weights\n")
     w("Each run's paper-protocol checkpoint re-scored 3× per mode; the table gives disjoint − shared (mean over passes), "
-      "averaged over the variant's runs (range across runs in brackets).\n")
+      "averaged over the variant's runs (range across runs in brackets). For variants trained disjoint (B1), the shared "
+      "pass scores a model in a setting it never trained in, so their large differences are not a gain from disjoint "
+      "evaluation; compare them in the disjoint-evaluation table below.\n")
     rows, crow = [], []
     rng_s = lambda xs: f"{np.mean(xs):+.2f}" + (f" ({min(xs):+.1f} to {max(xs):+.1f})" if len(xs) > 1 else "")
     for v in order:
@@ -481,6 +514,38 @@ def main():
     w("F1 difference (points):\n"); w(md_table(rows) + "\n")
     w("Recall difference at 0.5 (points), split by whether an illicit seed shares an account with another seed of its evaluation batch:\n")
     w(md_table(crow) + "\n")
+    log("disjoint-evaluation scores")
+    dprob = {}                                  # run -> {split: mean probability over its disjoint passes}
+    for m, r in runs.items():
+        f = os.path.join(a.outputs, m, "eval_ckpt", "probs.npz")
+        if r["qc"] and "disjoint" in r["qc"]["modes"] and os.path.exists(f):
+            z = np.load(f); n_ = r["qc"]["modes"].count("disjoint")
+            dprob[m] = {s: np.mean([z[f"disjoint#{i}_{s}"] for i in range(1, n_ + 1)], 0) for s in SPLITS}
+    dvar = [v for v in order if any(m in dprob for m in V[v]["members"])]
+    dsc, dpred = {}, {s: {} for s in SPLITS}
+    for v in dvar:
+        ms = [m for m in V[v]["members"] if m in dprob]
+        for k, ps in [(m, dprob[m]) for m in ms] + ([(f"ens:{v}", {s: np.mean([dprob[m][s] for m in ms], 0) for s in SPLITS})] if len(ms) > 1 else []):
+            t_ = E.best_threshold(Y["val"], ps["val"])[0]
+            for s in SPLITS: dpred[s][k] = ps[s] >= t_; dsc[(k, s)] = counts(Y[s], dpred[s][k])["F1"]
+    dboot = E.bootstrap_f1(Y["val"], dpred["val"], CL["val"], a.n_boot, a.seed)
+    dms = lambda v: [m for m in V[v]["members"] if m in dprob]
+    dmean = lambda v: np.mean([dsc[(m, "val")] for m in dms(v)]); dbm = lambda v: np.mean([dboot[m] for m in dms(v)], 0)
+    rows = []
+    for v in dvar:
+        ms = dms(v); multi = len(ms) > 1; both = multi and LEAD in dvar and len(dms(LEAD)) > 1
+        rows.append({"variant": v, "change vs r0": V[v]["desc"], "runs": len(ms), "val F1, runs": msd([dsc[(m, "val")] for m in ms]),
+                     f"Δ vs {LEAD}, runs": "" if v == LEAD or LEAD not in dvar else
+                     f"{dmean(v) - dmean(LEAD):+.2f} {dci_s((dbm(v) - dbm(LEAD)) * 100)}",
+                     "val F1, ensemble": f2(dsc[(f"ens:{v}", "val")]) if multi else "",
+                     f"Δ vs {LEAD}, ensembles": "" if v == LEAD or not both else
+                     f"{dsc[(f'ens:{v}', 'val')] - dsc[(f'ens:{LEAD}', 'val')]:+.2f} {dci_s((dboot[f'ens:{v}'] - dboot[f'ens:{LEAD}']) * 100)}",
+                     "test F1, runs": msd([dsc[(m, "test")] for m in ms]), "test F1, ensemble": f2(dsc[(f"ens:{v}", "test")]) if multi else ""})
+    w(f"**Scores with disjoint evaluation**, so B1 and the rest are compared on the same footing. Paper-protocol checkpoints; "
+      f"each run's probabilities averaged over its disjoint passes, thresholded at the value best on val. Ensemble: the mean "
+      f"over the variant's runs. Δ (val): mean over runs minus {LEAD}'s mean, and ensemble minus {LEAD}'s ensemble, "
+      f"with paired bootstrap intervals.\n")
+    w(md_table(rows) + "\n")
 
     # ---- 6. seed ensembles and overlap
     log("ensembles and overlap")

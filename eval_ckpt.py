@@ -63,6 +63,8 @@ def main():
     y, n_tr, n_trval = d["y"], d["n_tr"], d["n_trval"]; n_all = len(y)
     X = G.features(d, cfg["time"], cfg["meta"], cfg.get("recency", False), cfg.get("pair_feats", False),
                    cfg.get("window_feats", False), cfg.get("calendar", False)); Y = torch.from_numpy(y)
+    if cfg.get("entity"):
+        assert cfg.get("entity_version", 1) == D.ENTITY_VERSION, "this run's entity features differ from aml/data.py's"
     ent = D.entities(a.data, d, cfg["dataset"], cfg["max_edges"], a.cache) if cfg.get("entity") else None
     mkg = lambda n: G.make_graph(X, Y, d["src"], d["dst"], d["n_acc"], n, ent)
     splits = {"val": (mkg(n_trval), n_tr, n_trval), "test": (mkg(n_all), n_trval, n_all)}
