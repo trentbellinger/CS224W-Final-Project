@@ -10,6 +10,7 @@ T2S, T2R = ("txn", "sent_by", "account"), ("txn", "received_by", "account")
 PAIRS = [(S2T, T2S), (R2T, T2R)]; ETS = [e for p in PAIRS for e in p]
 E2A, A2E = ("entity", "owns", "account"), ("account", "owned_by", "entity")     # C2: an account's owner, an owner's accounts
 EGO_MODES = ("off", "shared", "disjoint")
+DIRECTIONS = ("none", "acc")    # direction-aware messages: none, or on the relations into accounts (txn -> account)
 
 
 def zs(a, ref):                                     # z-score `a` with the mean/std of the reference (training) rows
@@ -71,12 +72,20 @@ class Prep:
     """Loader transform. Re-inserts each seed's own txn->account links (sampling may drop them), records each seed's
     sender/receiver as `b.seed_acc` (bs x 2 local account indices), and adds ego flags on the seed txn and its two
     accounts unless ego == "off". In "shared" mode every seed's flags live in one merged graph (as in Multi-GNN); with a
-    disjoint loader each seed has its own copy of its neighbourhood, so the flags only mark that seed's own nodes."""
-    def __init__(self, ego):
-        assert ego in EGO_MODES; self.ego = ego
+    disjoint loader each seed has its own copy of its neighbourhood, so the flags only mark that seed's own nodes.
+    parent_links: every sampled account->txn link also gets its txn->account reverse, so an account hears from the txn
+    that brought it into the sample (otherwise only the seed links are re-inserted). direction="acc": each link into an
+    account gets `rev` = its txn is closer to a seed (in hops, within the batch graph) than the account, for the model's
+    separate forward / reverse message weights (a teammate's notebook, multignn_bipartite_pyg_multiseed.ipynb). `hops`:
+    the sampling depth (2 * len(fan)), which is as far as distances need counting."""
+    FAR = 1 << 20                                   # distance of nodes not reached (yet)
+
+    def __init__(self, ego, parent_links=False, direction="none", hops=4):
+        assert ego in EGO_MODES and direction in DIRECTIONS
+        self.ego, self.parent_links, self.direction, self.hops = ego, parent_links, direction, hops
 
     def __call__(self, b):
-        bs = b["txn"].batch_size
+        bs, n_acc = b["txn"].batch_size, b["account"].num_nodes
         seed_acc = torch.full((bs, 2), -1, dtype=torch.long)
         flags = {k: torch.zeros(b[k].num_nodes, 1) for k in ("account", "txn")}
         flags["txn"][:bs] = 1
@@ -85,18 +94,39 @@ class Prep:
             seed_acc[t[m], i] = a[m]; flags["account"][a[m]] = 1
             keep = b[bw].edge_index[0] >= bs        # drop sampled copies of seed links, append the full set
             b[bw].edge_index = torch.cat([b[bw].edge_index[:, keep], b[fw].edge_index[:, m].flip(0)], 1)
+            if self.parent_links:                   # the reverse of every account->txn link, without duplicates
+                ei = torch.cat([b[bw].edge_index, b[fw].edge_index.flip(0)], 1)
+                u = torch.unique(ei[0] * n_acc + ei[1]); b[bw].edge_index = torch.stack([u // n_acc, u % n_acc])
+        if self.direction != "none":
+            # hops from the nearest seed, over links in either direction: accounts at odd, txns at even distances
+            at = torch.cat([torch.cat([b[fw].edge_index, b[bw].edge_index.flip(0)], 1) for fw, bw in PAIRS], 1)
+            dist = {k: torch.full((b[k].num_nodes,), self.FAR, dtype=torch.long) for k in ("account", "txn")}
+            dist["txn"][:bs] = 0
+            for h in range(self.hops):
+                if h % 2 == 0: dist["account"].scatter_reduce_(0, at[0], dist["txn"][at[1]] + 1, reduce="amin")
+                else:          dist["txn"].scatter_reduce_(0, at[1], dist["account"][at[0]] + 1, reduce="amin")
+            for _, bw in PAIRS:
+                t, a = b[bw].edge_index; b[bw].rev = dist["txn"][t] < dist["account"][a]
         if self.ego != "off":
             for k in flags: b[k].x = torch.cat([b[k].x, flags[k]], 1)
         b.seed_acc = seed_acc
         return b
 
 
-def make_loader(g, lo, hi, train, batch_size, fan, ego, workers=0, pin_memory=False, entity_fan=None):
+def make_loader(g, lo, hi, train, batch_size, fan, ego, workers=0, pin_memory=False, entity_fan=None,
+                parent_links=False, direction="none"):
     """Seeds are txns lo..hi-1. Training shuffles; evaluation keeps time order with 2x larger batches."""
     return NeighborLoader(g, num_neighbors=num_neighbors(fan, entity_fan), input_nodes=("txn", torch.arange(lo, hi)),
-                          batch_size=batch_size * (1 if train else 2), shuffle=train, transform=Prep(ego),
+                          batch_size=batch_size * (1 if train else 2), shuffle=train,
+                          transform=Prep(ego, parent_links, direction, 2 * len(fan)),
                           disjoint=ego == "disjoint", num_workers=workers,
                           persistent_workers=train and workers > 0, pin_memory=pin_memory)
+
+
+def rev_flags(b):
+    """The batch's `rev` flags per relation (direction-aware runs), or None."""
+    r = {bw: b[bw].rev for _, bw in PAIRS if "rev" in b[bw]}
+    return r or None
 
 
 def check_batch(b, y):
@@ -107,3 +137,8 @@ def check_batch(b, y):
         t = b[et].edge_index[1 if et in (S2T, R2T) else 0]       # txn end of the link
         assert torch.equal(torch.bincount(t[t < bs], minlength=bs), torch.ones(bs, dtype=torch.long)), et
     assert (b.seed_acc >= 0).all()
+    for fw, bw in PAIRS:
+        if "rev" in b[bw]:                          # links from a seed are reverse links; other links into seed accounts aren't
+            t, a = b[bw].edge_index; r = b[bw].rev; seed_acct = torch.zeros(b["account"].num_nodes, dtype=torch.bool)
+            seed_acct[b.seed_acc.flatten()] = True
+            assert r[t < bs].all() and not r[(t >= bs) & seed_acct[a]].any(), bw

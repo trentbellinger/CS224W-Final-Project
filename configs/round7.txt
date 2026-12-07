@@ -1,0 +1,19 @@
+# Round 7 (whole DGX, 8 GPUs). All trained and evaluated as before (shared ego flags, evaluation in time order), 30 epochs.
+#   mkdir -p logs; POST='$PY report.py --shortlist r0 c1_notime c1_notime_c2v2 c1_notime_pair c1_notime_pair_win c1_notime_pair_c2 c1_notime_pair_win_c2' \
+#     sbatch -p gpu-dgx --gres=gpu:8 -J round7 slurm/node.sbatch configs/round7.txt
+# Direction-aware messages (a teammate's notebook, multignn_bipartite_pyg_multiseed.ipynb, DIRECTION="acc"): parent links
+# plus separate weights for messages into accounts from txns closer to / farther from the seed. Without the notebook's
+# per-graph account features (they summarise each account's whole period, later activity included) and with our 30 epochs.
+# On a finalist: adopt if the 3-seed mean beats pair + windows' 5-seed mean by >= 0.5 val F1 (ours) and isn't worse on the
+# paper protocol or val AP.
+--run-name c1_notime_pair_win_dir     --recency --no-time --pair-feats --window-feats --parent-links --direction acc --seed 1
+--run-name c1_notime_pair_win_dir_s2  --recency --no-time --pair-feats --window-feats --parent-links --direction acc --seed 2
+--run-name c1_notime_pair_win_dir_s3  --recency --no-time --pair-feats --window-feats --parent-links --direction acc --seed 3
+# pair + windows to 5 seeds, against pair + windows + C2's 5: pick pair + windows + C2 only if it stays ahead on both val F1
+# (ours) and val AP, otherwise pair + windows (simpler, ~1.3x faster)
+--run-name c1_notime_pair_win_s4      --recency --no-time --pair-feats --window-feats --seed 4
+--run-name c1_notime_pair_win_s5      --recency --no-time --pair-feats --window-feats --seed 5
+# the same on c1_notime, against its 3 seeds: the direction change by itself
+--run-name c1_notime_dir              --recency --no-time --parent-links --direction acc --seed 1
+--run-name c1_notime_dir_s2           --recency --no-time --parent-links --direction acc --seed 2
+--run-name c1_notime_dir_s3           --recency --no-time --parent-links --direction acc --seed 3

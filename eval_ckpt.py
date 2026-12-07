@@ -69,9 +69,10 @@ def main():
     mkg = lambda n: G.make_graph(X, Y, d["src"], d["dst"], d["n_acc"], n, ent)
     splits = {"val": (mkg(n_trval), n_tr, n_trval), "test": (mkg(n_all), n_trval, n_all)}
     loader = lambda g, lo, hi, ego, w=workers: G.make_loader(g, lo, hi, False, cfg["batch_size"], cfg["fan"], ego, w,
-                                                            device.type == "cuda", cfg.get("entity_fan", 10) if ent else None)
+                                                            device.type == "cuda", cfg.get("entity_fan", 10) if ent else None,
+                                                            cfg.get("parent_links", False), cfg.get("direction", "none"))
     model = M.Net(cfg["hidden"], 2 * len(cfg["fan"]), cfg["dropout"], cfg["agg"], cfg["readout"], ent is not None,
-                  3 if cfg.get("three_class") else 2).to(device)
+                  3 if cfg.get("three_class") else 2, cfg.get("direction", "none")).to(device)
     g, lo, hi = splits["val"]
     with torch.no_grad(): model.eval(); forward(model, next(iter(loader(g, lo, hi, a.modes[0], 0))), device)  # materialise lazy layers
     model.load_state_dict(ck["model"])

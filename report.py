@@ -37,7 +37,8 @@ NOT_IN = "(illicit, not in a pattern)"
 BASE = "r0"
 LEAD = "c1_notime"                          # the current best line: unfinished runs are also compared with it
 ADDED = {"recency": False, "entity": False, "entity_fan": 10, "pair_feats": False, "window_feats": False,   # settings newer
-         "calendar": False, "oop_weight": 1.0, "three_class": False}                                       # than some runs
+         "calendar": False, "oop_weight": 1.0, "three_class": False,                                       # than some runs
+         "parent_links": False, "direction": "none"}
 
 
 # ---------------------------------------------------------------- metrics
@@ -209,7 +210,8 @@ def describe(cfg, base):
     nice = {("recency", True): "+ recency features (C1)", ("time", False): "− timestamp", ("readout", "txn_acc"): "+ account readout (B2)",
             ("ego", "disjoint"): "disjoint training (B1)", ("ego", "off"): "no ego flags", ("entity", True): "+ entity nodes (C2)",
             ("meta", False): "− account metadata", ("pair_feats", True): "+ pair history", ("window_feats", True): "+ account windows",
-            ("calendar", True): "+ hour and weekday", ("three_class", True): "3 classes (in / out of pattern)"}
+            ("calendar", True): "+ hour and weekday", ("three_class", True): "3 classes (in / out of pattern)",
+            ("parent_links", True): "+ parent links", ("direction", "acc"): "+ direction-aware messages"}
     for k in c:
         if k in ("fan", "seed", "snap", "entity_fan", "entity_version") or c.get(k) == b.get(k): continue
         out.append(f"out-of-pattern weight ×{c[k]:g}" if k == "oop_weight" else nice.get((k, c[k]), f"{k} {c[k]}"))

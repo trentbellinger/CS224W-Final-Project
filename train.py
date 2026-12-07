@@ -29,7 +29,8 @@ from aml.evaluate import scores, best_threshold, pattern_recall
 
 NOT_CFG = {"run_name", "data", "out", "cache", "resume", "workers"}     # settings that don't change the result
 ADDED = {"recency": False, "entity": False, "entity_fan": 10,          # settings newer than some runs: their value in older configs
-         "pair_feats": False, "window_feats": False, "calendar": False, "oop_weight": 1.0, "three_class": False}
+         "pair_feats": False, "window_feats": False, "calendar": False, "oop_weight": 1.0, "three_class": False,
+         "parent_links": False, "direction": "none"}
 
 
 def same_cfg(a, b):                         # compare configs, reading settings an older config lacks as their defaults
@@ -64,6 +65,10 @@ def parse_args(argv=None):
     m.add_argument("--window-feats", action=argparse.BooleanOptionalAction, default=False,
                    help="per sender and receiver: txns, incoming and outgoing txns in the last hour / day / week, amount received in the last day")
     m.add_argument("--calendar", action=argparse.BooleanOptionalAction, default=False, help="hour of day (sin, cos) and weekday")
+    m.add_argument("--parent-links", action=argparse.BooleanOptionalAction, default=False,
+                   help="every sampled account->txn link also carries a message back (txn->account), as in a teammate's notebook")
+    m.add_argument("--direction", choices=G.DIRECTIONS, default="none",
+                   help="acc: separate message weights into accounts from txns closer to / farther from the seed (not with --entity)")
     t = p.add_argument_group("training")
     t.add_argument("--lr", type=float, default=0.006213)
     t.add_argument("--hidden", type=int, default=66)
@@ -85,7 +90,7 @@ def parse_args(argv=None):
 
 def forward(model, b, device):
     b = b.to(device); bs = b["txn"].batch_size
-    return model(b.x_dict, b.edge_index_dict, bs, b.seed_acc), b["txn"].y[:bs], b["txn"].n_id[:bs].cpu()
+    return model(b.x_dict, b.edge_index_dict, bs, b.seed_acc, G.rev_flags(b)), b["txn"].y[:bs], b["txn"].n_id[:bs].cpu()
 
 
 @torch.no_grad()
@@ -117,6 +122,7 @@ def main(argv=None):
     torch.set_num_threads(ncpu)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     run_dir = os.path.join(a.out, a.run_name); os.makedirs(run_dir, exist_ok=True)
+    if a.entity and a.direction != "none": sys.exit("--direction doesn't count hops through entity nodes, so it can't be used with --entity")
     cfg = {k: v for k, v in vars(a).items() if k not in NOT_CFG}
     if a.entity: cfg["entity_version"] = D.ENTITY_VERSION     # C2 runs before v2 lack it (v1); a v1 checkpoint won't resume
     ck = os.path.join(run_dir, "ckpt.pt")
@@ -146,9 +152,9 @@ def main(argv=None):
     # loaders and model
     torch.manual_seed(a.seed); np.random.seed(a.seed)
     mk = lambda g, lo, hi, train: G.make_loader(g, lo, hi, train, a.batch_size, a.fan, a.ego, workers, device.type == "cuda",
-                                                a.entity_fan if a.entity else None)
+                                                a.entity_fan if a.entity else None, a.parent_links, a.direction)
     tr_ld, val_ld, te_ld = mk(graphs["tr"], 0, n_tr, True), mk(graphs["val"], n_tr, n_trval, False), mk(graphs["te"], n_trval, n_all, False)
-    model = M.Net(a.hidden, 2 * len(a.fan), a.dropout, a.agg, a.readout, a.entity, 3 if a.three_class else 2).to(device)
+    model = M.Net(a.hidden, 2 * len(a.fan), a.dropout, a.agg, a.readout, a.entity, 3 if a.three_class else 2, a.direction).to(device)
     b0 = next(iter(tr_ld)); G.check_batch(b0, y)
     with torch.no_grad(): model.eval(); forward(model, b0, device)          # materialise lazy layers
     print("first batch:", {k: b0[k].num_nodes for k in b0.node_types}, "nodes |",
