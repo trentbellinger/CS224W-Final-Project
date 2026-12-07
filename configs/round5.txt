@@ -29,3 +29,8 @@
 --run-name c1_notime_c2v2_s2     --recency --no-time --entity --seed 2
 --run-name c1_notime_c2v2_s3     --recency --no-time --entity --seed 3
 --run-name c1_notime_pair_c2     --recency --no-time --pair-feats --entity
+# morning layer (decided 23:40): keeps the DGX busy until ~08:00; final-model seeds 4-5 if pair holds up, and pair +
+# windows + C2 as the next 2x2-style cell
+--run-name c1_notime_pair_s4      --recency --no-time --pair-feats --seed 4
+--run-name c1_notime_pair_s5      --recency --no-time --pair-feats --seed 5
+--run-name c1_notime_pair_win_c2  --recency --no-time --pair-feats --window-feats --entity
