@@ -25,8 +25,8 @@ from sklearn.metrics import precision_recall_curve, roc_curve, roc_auc_score, av
 from aml import data as D, evaluate as E
 
 warnings.filterwarnings("ignore", category=RuntimeWarning)
-VCOLOR = {"r0": "#2a78d6", "c1_notime": "#eb6834", "c1": "#1baf7a", "deep": "#eda100", "c1_notime_dj": "#e87ba4",
-          "c1_notime_c2": "#008300", "c1_notime_pair": "#6250d6", "c1_notime_pair_win": "#e34948"}   # 8 slots, follows the
+VCOLOR = {"r0": "#2a78d6", "c1_notime": "#eb6834", "c1": "#1baf7a", "c1_notime_pair_c2": "#eda100", "c1_notime_dj": "#e87ba4",
+          "c1_notime_c2v2": "#008300", "c1_notime_pair": "#6250d6", "c1_notime_pair_win": "#e34948"}   # 8 slots, follows the
                                                                                                   # name; others: grey
 SURF, INK, INK2, MUTED, GRID, AXIS, MID = "#fcfcfb", "#0b0b0b", "#52514e", "#898781", "#e1e0d9", "#c3c2b7", "#f0efec"
 DIV = LinearSegmentedColormap.from_list("div", ["#e34948", MID, "#2a78d6"])
