@@ -81,4 +81,14 @@ done
 
 echo "queue empty, $(stamp). Runs:"; failed=0
 for RUN in "${!state[@]}"; do echo "  $RUN: ${state[$RUN]}"; [[ ${state[$RUN]} == FAILED* ]] && failed=1; done
+
+# POST (optional): a command run once on the node after the queue is empty, while the job still holds it, e.g.
+#   POST='$PY report.py --shortlist r0 c1_notime' sbatch ... slurm/node.sbatch configs/x.txt
+# A failed post step is reported but doesn't change the job's exit code.
+if [ -n "${POST:-}" ]; then
+    echo "post step: $POST | $(stamp)"; export PY TMPDIR=/dev/shm/$USER-$SLURM_JOB_ID-post; mkdir -p "$TMPDIR"
+    srun --exact --ntasks=1 --cpus-per-task="$SLURM_CPUS_ON_NODE" --mem="${MEM_RUN}M" bash -c "$POST" \
+        && echo "post step done | $(stamp)" || echo "post step FAILED | $(stamp)"
+    rm -rf "$TMPDIR"
+fi
 exit $failed

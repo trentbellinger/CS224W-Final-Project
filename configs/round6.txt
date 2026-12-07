@@ -1,0 +1,15 @@
+# Round 6 (whole DGX, 8 GPUs): seeds, to see which round-5 results hold up. All trained as before (shared ego flags).
+#   mkdir -p logs; POST='$PY report.py --shortlist r0 c1_notime c1_notime_c2v2 c1_notime_pair c1_notime_pair_win c1_notime_pair_c2 c1_notime_pair_win_c2' \
+#     sbatch -p gpu-dgx --gres=gpu:8 -J round6 slurm/node.sbatch configs/round6.txt
+# pair + windows + C2 and C2 alone to 5 seeds each (final-model comparison, as many seeds as the paper); entity-node runs
+# first, since they take longest (~3.9 h against ~3.1 h)
+--run-name c1_notime_pair_win_c2_s2  --recency --no-time --pair-feats --window-feats --entity --seed 2
+--run-name c1_notime_pair_win_c2_s3  --recency --no-time --pair-feats --window-feats --entity --seed 3
+--run-name c1_notime_pair_win_c2_s4  --recency --no-time --pair-feats --window-feats --entity --seed 4
+--run-name c1_notime_pair_win_c2_s5  --recency --no-time --pair-feats --window-feats --entity --seed 5
+--run-name c1_notime_c2v2_s4         --recency --no-time --entity --seed 4
+--run-name c1_notime_c2v2_s5         --recency --no-time --entity --seed 5
+# pair + C2 (pair + windows + C2 without the windows) to 2 seeds: which of pair and windows does the work on top of C2
+--run-name c1_notime_pair_c2_s2      --recency --no-time --pair-feats --entity --seed 2
+# pair + windows without C2 to 3 seeds
+--run-name c1_notime_pair_win_s3     --recency --no-time --pair-feats --window-feats --seed 3
