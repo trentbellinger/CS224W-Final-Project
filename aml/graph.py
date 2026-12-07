@@ -3,6 +3,7 @@ import numpy as np, torch
 from torch_geometric.data import HeteroData
 from torch_geometric.loader import NeighborLoader
 from .data import onehot, recency
+from . import history as H
 
 S2T, R2T = ("account", "sends", "txn"),    ("account", "receives", "txn")
 T2S, T2R = ("txn", "sent_by", "account"), ("txn", "received_by", "account")
@@ -15,15 +16,29 @@ def zs(a, ref):                                     # z-score `a` with the mean/
     sd = ref.std(0); return ((a - ref.mean(0)) / np.where(sd == 0, 1, sd)).astype(np.float32)
 
 
-def features(d, use_time=True, use_meta=True, use_recency=False):
+def _with_missing(A, n_tr):
+    """z-score columns on training rows, after filling NaN with the training median; adds a 0/1 column per column with NaN."""
+    nan = np.isnan(A); has = nan.any(0)
+    A = np.where(nan, np.nanmedian(A[:n_tr], 0), A)
+    return [zs(A, A[:n_tr]), nan[:, has].astype(np.float32)]
+
+
+def features(d, use_time=True, use_meta=True, use_recency=False, use_pair=False, use_window=False, use_calendar=False):
     """Transaction inputs: [timestamp, log-amount] and the ports z-scored on training rows, one-hot currency and
-    payment format, the 0/1 account-metadata flags, then (C1) the z-scored recency gaps and their no-earlier-event flags."""
+    payment format, the 0/1 account-metadata flags, then (C1) the z-scored recency gaps and their no-earlier-event flags,
+    then (round 5) pair-history and account-window features (aml/history.py) and hour-of-day / weekday encodings.
+    Every history feature uses earlier rows only; see aml/history.py."""
     n_tr, num, port = d["n_tr"], d["num"], d["port"].astype(np.float64)
     cols = [0, 1] if use_time else [1]
     parts = [zs(num[:, cols], num[:n_tr, cols]), onehot(d["recv_cur"]), onehot(d["fmt"]), zs(port, port[:n_tr])]
     if use_meta: parts.append(d["meta"].astype(np.float32))
     if use_recency:
         gap, none = recency(d["src"], d["dst"], num[:, 0]); parts += [zs(gap, gap[:n_tr]), none.astype(np.float32)]
+    if use_pair: parts += _with_missing(H.pair_features(d["src"], d["dst"], num[:, 0])[1], n_tr)
+    if use_window: parts += _with_missing(H.window_features(d["src"], d["dst"], num[:, 0], np.expm1(num[:, 1]))[1], n_tr)
+    if use_calendar:                                # time of day and weekday (relative to the first day): periodic, no drift
+        t = num[:, 0].astype(np.int64); h = 2 * np.pi * (t % H.DAY) / H.DAY
+        parts += [np.stack([np.sin(h), np.cos(h)], 1).astype(np.float32), onehot((t // H.DAY) % 7, 7)]
     return torch.from_numpy(np.concatenate(parts, 1))
 
 

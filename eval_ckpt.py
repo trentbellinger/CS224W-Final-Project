@@ -61,13 +61,15 @@ def main():
 
     d = D.load(a.data, cfg["dataset"], cfg["max_edges"], a.cache)
     y, n_tr, n_trval = d["y"], d["n_tr"], d["n_trval"]; n_all = len(y)
-    X = G.features(d, cfg["time"], cfg["meta"], cfg.get("recency", False)); Y = torch.from_numpy(y)
+    X = G.features(d, cfg["time"], cfg["meta"], cfg.get("recency", False), cfg.get("pair_feats", False),
+                   cfg.get("window_feats", False), cfg.get("calendar", False)); Y = torch.from_numpy(y)
     ent = D.entities(a.data, d, cfg["dataset"], cfg["max_edges"], a.cache) if cfg.get("entity") else None
     mkg = lambda n: G.make_graph(X, Y, d["src"], d["dst"], d["n_acc"], n, ent)
     splits = {"val": (mkg(n_trval), n_tr, n_trval), "test": (mkg(n_all), n_trval, n_all)}
     loader = lambda g, lo, hi, ego, w=workers: G.make_loader(g, lo, hi, False, cfg["batch_size"], cfg["fan"], ego, w,
                                                             device.type == "cuda", cfg.get("entity_fan", 10) if ent else None)
-    model = M.Net(cfg["hidden"], 2 * len(cfg["fan"]), cfg["dropout"], cfg["agg"], cfg["readout"], ent is not None).to(device)
+    model = M.Net(cfg["hidden"], 2 * len(cfg["fan"]), cfg["dropout"], cfg["agg"], cfg["readout"], ent is not None,
+                  3 if cfg.get("three_class") else 2).to(device)
     g, lo, hi = splits["val"]
     with torch.no_grad(): model.eval(); forward(model, next(iter(loader(g, lo, hi, a.modes[0], 0))), device)  # materialise lazy layers
     model.load_state_dict(ck["model"])

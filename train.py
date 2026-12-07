@@ -28,7 +28,8 @@ from aml import data as D, graph as G, model as M
 from aml.evaluate import scores, best_threshold, pattern_recall
 
 NOT_CFG = {"run_name", "data", "out", "cache", "resume", "workers"}     # settings that don't change the result
-ADDED = {"recency": False, "entity": False, "entity_fan": 10}           # settings newer than some runs: their value in older configs
+ADDED = {"recency": False, "entity": False, "entity_fan": 10,          # settings newer than some runs: their value in older configs
+         "pair_feats": False, "window_feats": False, "calendar": False, "oop_weight": 1.0, "three_class": False}
 
 
 def same_cfg(a, b):                         # compare configs, reading settings an older config lacks as their defaults
@@ -58,11 +59,20 @@ def parse_args(argv=None):
     m.add_argument("--entity", action=argparse.BooleanOptionalAction, default=False,
                    help="C2: entity nodes (account owners, from DATASET_accounts.csv) linked to their accounts")
     m.add_argument("--entity-fan", type=int, default=10, help="C2: accounts sampled per entity")
+    m.add_argument("--pair-feats", action=argparse.BooleanOptionalAction, default=False,
+                   help="txns of the same pair in the last day / week, time since the pair's previous txn, reverse txns in the last week")
+    m.add_argument("--window-feats", action=argparse.BooleanOptionalAction, default=False,
+                   help="per sender and receiver: txns, incoming and outgoing txns in the last hour / day / week, amount received in the last day")
+    m.add_argument("--calendar", action=argparse.BooleanOptionalAction, default=False, help="hour of day (sin, cos) and weekday")
     t = p.add_argument_group("training")
     t.add_argument("--lr", type=float, default=0.006213)
     t.add_argument("--hidden", type=int, default=66)
     t.add_argument("--w-ce1", type=float, default=1.0, help="class weight, licit")
     t.add_argument("--w-ce2", type=float, default=6.275, help="class weight, illicit")
+    t.add_argument("--oop-weight", type=float, default=1.0,
+                   help="extra loss weight of illicit training txns outside every laundering pattern (uses the patterns file in training only)")
+    t.add_argument("--three-class", action=argparse.BooleanOptionalAction, default=False,
+                   help="train licit / in-pattern / out-of-pattern classes (patterns file in training only); P(illicit) = sum of the last two")
     t.add_argument("--dropout", type=float, default=0.105, help="dropout in the readout MLP")
     t.add_argument("--batch-size", type=int, default=1024, help="seeds per training batch; evaluation uses 2x")
     t.add_argument("--epochs", type=int, default=30, help="also the length of the cosine LR schedule")
@@ -79,12 +89,16 @@ def forward(model, b, device):
 
 
 @torch.no_grad()
-def evaluate(model, ld, device):            # returns P(illicit) and transaction ids
-    model.eval(); probs, ids = [], []
+def evaluate(model, ld, device, logits=False):
+    """P(illicit) and transaction ids (and, with logits=True, the log-odds of illicit, which unlike float32
+    probabilities don't saturate at 1). With three classes, illicit = in-pattern or out-of-pattern."""
+    model.eval(); probs, ids, lgs = [], [], []
     for b in ld:
-        out, _, n_id = forward(model, b, device)
-        probs.append(out.softmax(-1)[:, 1].cpu()); ids.append(n_id)
-    return torch.cat(probs).numpy(), torch.cat(ids).numpy()
+        out, _, n_id = forward(model, b, device); out = out.float()
+        probs.append(out.softmax(-1)[:, 1:].sum(-1).cpu()); ids.append(n_id)
+        lgs.append((torch.logsumexp(out[:, 1:], -1) - out[:, 0]).cpu())
+    res = torch.cat(probs).numpy(), torch.cat(ids).numpy()
+    return (*res, torch.cat(lgs).numpy()) if logits else res
 
 
 def save_atomic(write, path):               # a job killed mid-write never leaves a truncated file behind
@@ -118,10 +132,14 @@ def main(argv=None):
     y, n_tr, n_trval = d["y"], d["n_tr"], d["n_trval"]; n_all = len(y)
     print(f"{n_all:,} transactions | {d['n_acc']:,} accounts | illicit: {y.sum():,} ({y.mean()*100:.3f}%) | "
           f"train {n_tr:,} | val {n_trval-n_tr:,} | test {n_all-n_trval:,} | loaded in {time.time()-t0:.0f}s")
-    X = G.features(d, a.time, a.meta, a.recency); Y = torch.from_numpy(y)
+    X = G.features(d, a.time, a.meta, a.recency, a.pair_feats, a.window_feats, a.calendar); Y = torch.from_numpy(y)
     ent = D.entities(a.data, d, a.dataset, a.max_edges, a.cache) if a.entity else None
     if ent is not None: print(f"entities: {ent['x'].shape[0]:,} owners of {d['n_acc']:,} accounts | entity inputs: {ent['x'].shape[1]}")
     graphs = {k: G.make_graph(X, Y, d["src"], d["dst"], d["n_acc"], n, ent) for k, n in (("tr", n_tr), ("val", n_trval), ("te", n_all))}
+    grouped = a.three_class or a.oop_weight != 1.0
+    if grouped:     # training txns only: 0 licit, 1 illicit in a laundering pattern, 2 illicit outside every pattern
+        grp = (y + (y.astype(bool) & (d["pattern"] < 0))).astype(np.int64); graphs["tr"]["txn"].grp = torch.from_numpy(grp[:n_tr])
+        print(f"training groups: {np.bincount(grp[:n_tr], minlength=3).tolist()} (licit, in-pattern, out-of-pattern)")
     print(graphs["tr"], "| transaction inputs:", X.shape[1])
 
     # loaders and model
@@ -129,7 +147,7 @@ def main(argv=None):
     mk = lambda g, lo, hi, train: G.make_loader(g, lo, hi, train, a.batch_size, a.fan, a.ego, workers, device.type == "cuda",
                                                 a.entity_fan if a.entity else None)
     tr_ld, val_ld, te_ld = mk(graphs["tr"], 0, n_tr, True), mk(graphs["val"], n_tr, n_trval, False), mk(graphs["te"], n_trval, n_all, False)
-    model = M.Net(a.hidden, 2 * len(a.fan), a.dropout, a.agg, a.readout, a.entity).to(device)
+    model = M.Net(a.hidden, 2 * len(a.fan), a.dropout, a.agg, a.readout, a.entity, 3 if a.three_class else 2).to(device)
     b0 = next(iter(tr_ld)); G.check_batch(b0, y)
     with torch.no_grad(): model.eval(); forward(model, b0, device)          # materialise lazy layers
     print("first batch:", {k: b0[k].num_nodes for k in b0.node_types}, "nodes |",
@@ -138,6 +156,13 @@ def main(argv=None):
     opt = torch.optim.Adam(model.parameters(), lr=a.lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=a.epochs, eta_min=a.lr * 0.01)
     loss_fn = nn.CrossEntropyLoss(weight=torch.tensor([a.w_ce1, a.w_ce2], device=device))
+    gw = torch.tensor([a.w_ce1, a.w_ce2, a.w_ce2 * a.oop_weight], device=device)    # per group, when grouped
+
+    def batch_loss(out, lab, b):
+        if not grouped: return loss_fn(out, lab)
+        g = b["txn"].grp[:b["txn"].batch_size].to(device); w = gw[g]          # weighted mean, as CrossEntropyLoss does
+        nll = nn.functional.cross_entropy(out, g if a.three_class else lab, reduction="none")
+        return (w * nll).sum() / w.sum()
     VI, TI = np.arange(n_tr, n_trval), np.arange(n_trval, n_all)             # evaluation order (loaders do not shuffle)
 
     # best: epoch with the best val F1 at its val-tuned threshold (our protocol). best05: epoch with the best val F1 at 0.5
@@ -147,7 +172,7 @@ def main(argv=None):
         model.load_state_dict(st["model"]); opt.load_state_dict(st["opt"]); sched.load_state_dict(st["sched"])
         best, best05, hist, start = st["best"], st["best05"], st["hist"], st["epoch"]; print(f"resumed from epoch {start}")
         del st
-    keep = lambda ep, vp, tp_, **kw: dict(epoch=ep + 1, val_prob=vp, test_prob=tp_, **kw,
+    keep = lambda ep, vp, tp_, **kw: dict(epoch=ep + 1, val_prob=vp, test_prob=tp_, val_logit=vl, test_logit=tl, **kw,
                                           model={k: w.detach().cpu().clone() for k, w in model.state_dict().items()})
     write_text(os.path.join(run_dir, "config.json"), json.dumps(cfg, indent=2))
 
@@ -156,13 +181,13 @@ def main(argv=None):
         if device.type == "cuda": torch.cuda.reset_peak_memory_stats()
         tty, nb = sys.stderr.isatty(), len(tr_ld)
         for i, b in enumerate(tqdm(tr_ld, desc=f"epoch {ep+1}", leave=False, disable=not tty)):
-            out, lab, _ = forward(model, b, device); loss = loss_fn(out, lab)
+            out, lab, _ = forward(model, b, device); loss = batch_loss(out, lab, b)
             opt.zero_grad(); loss.backward(); nn.utils.clip_grad_norm_(model.parameters(), a.clip); opt.step()
-            losses.append(loss.item()); tp.append(out.argmax(-1).cpu()); tt.append(lab.cpu())
+            losses.append(loss.item()); tp.append((out.argmax(-1) > 0).long().cpu()); tt.append(lab.cpu())
             if not tty and (i + 1) % max(1, nb // 10) == 0 and i + 1 < nb:     # progress in batch logs, every ~10%
                 print(f"  epoch {ep+1}: {i+1}/{nb} batches, {time.time()-t0:.0f}s, loss {np.mean(losses[-(nb // 10):]):.4f}")
         sched.step(); tr_f1 = f1_score(torch.cat(tt).numpy(), torch.cat(tp).numpy(), zero_division=0); t_train = time.time() - t0
-        vp, vi = evaluate(model, val_ld, device); tp_, ti = evaluate(model, te_ld, device)
+        vp, vi, vl = evaluate(model, val_ld, device, logits=True); tp_, ti, tl = evaluate(model, te_ld, device, logits=True)
         assert np.array_equal(vi, VI) and np.array_equal(ti, TI)
         thr, _ = best_threshold(y[vi], vp)                                   # tuned on validation only
         v, t = scores(y[vi], vp >= thr), scores(y[ti], tp_ >= thr)
@@ -182,8 +207,9 @@ def main(argv=None):
 
     summary = {}
     for name, label, b in (("best05", "paper", best05), ("best", "ours", best)):
+        lg = {k: b[k] for k in ("val_logit", "test_logit") if k in b}        # absent when resumed from an older checkpoint
         np.savez_compressed(os.path.join(run_dir, f"probs_{name}.npz"), val_prob=b["val_prob"], test_prob=b["test_prob"],
-                            val_ids=VI, test_ids=TI, epoch=b["epoch"])
+                            val_ids=VI, test_ids=TI, epoch=b["epoch"], **lg)
         torch.save(dict(cfg=cfg, epoch=b["epoch"], model=b["model"]), os.path.join(run_dir, f"{name}.pt"))
         summary[label] = {k: b[k] for k in ("epoch", "val_f1", "thr", "test")}
         print(f"{label} protocol: best val F1 at {'threshold 0.5' if label == 'paper' else 'the val-tuned threshold'} "

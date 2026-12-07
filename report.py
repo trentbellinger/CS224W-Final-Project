@@ -34,7 +34,8 @@ PROTOS = {"paper": ("paper_protocol", "probs_best05.npz"), "ours": ("ours", "pro
 SPLITS = ("val", "test")
 NOT_IN = "(illicit, not in a pattern)"
 BASE = "r0"
-ADDED = {"recency": False, "entity": False, "entity_fan": 10}         # settings newer than some runs (as in train.py)
+ADDED = {"recency": False, "entity": False, "entity_fan": 10, "pair_feats": False, "window_feats": False,   # settings newer
+         "calendar": False, "oop_weight": 1.0, "three_class": False}                                       # than some runs
 
 
 # ---------------------------------------------------------------- metrics
@@ -203,10 +204,11 @@ def describe(cfg, base):
         out.append(f"{len(c['fan'])} account hops (fan {fs})" if len(c["fan"]) != len(b["fan"]) else f"wider sampling (fan {fs})")
     nice = {("recency", True): "+ recency features (C1)", ("time", False): "− timestamp", ("readout", "txn_acc"): "+ account readout (B2)",
             ("ego", "disjoint"): "disjoint training (B1)", ("ego", "off"): "no ego flags", ("entity", True): "+ entity nodes (C2)",
-            ("meta", False): "− account metadata"}
+            ("meta", False): "− account metadata", ("pair_feats", True): "+ pair history", ("window_feats", True): "+ account windows",
+            ("calendar", True): "+ hour and weekday", ("three_class", True): "3 classes (in / out of pattern)"}
     for k in c:
         if k in ("fan", "seed", "snap", "entity_fan") or c.get(k) == b.get(k): continue
-        out.append(nice.get((k, c[k]), f"{k} {c[k]}"))
+        out.append(f"out-of-pattern weight ×{c[k]:g}" if k == "oop_weight" else nice.get((k, c[k]), f"{k} {c[k]}"))
     return ", ".join(out) or "baseline"
 
 

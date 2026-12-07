@@ -35,7 +35,7 @@ class Net(nn.Module):
     [h_txn, h_sender, h_receiver] of the seed (IMPROVEMENTS B2). entity=True (C2): entity nodes; accounts also take their
     owner's state (one message, summed), and entities aggregate their accounts (PNA). Without it, the parameters are
     exactly those of earlier runs, so their checkpoints load."""
-    def __init__(self, h, n_layers, final_dropout, agg="pna", readout="txn", entity=False):
+    def __init__(self, h, n_layers, final_dropout, agg="pna", readout="txn", entity=False, n_out=2):
         super().__init__()
         assert agg in ("pna", "sum") and readout in ("txn", "txn_acc")
         NT = ("account", "txn") + (("entity",) if entity else ()); self.readout = readout
@@ -47,7 +47,7 @@ class Net(nn.Module):
         self.mix   = nn.ModuleList([nn.ModuleDict({k: nn.Sequential(nn.Linear(n_in[k] * h, h), nn.ReLU(), nn.Linear(h, h)) for k in NT}) for _ in range(n_layers)])
         self.bns   = nn.ModuleList([nn.ModuleDict({k: BatchNorm(h) for k in NT}) for _ in range(n_layers)])
         self.head  = nn.Sequential(Linear((3 if readout == "txn_acc" else 1) * h, 50), nn.ReLU(), nn.Dropout(final_dropout),
-                                   Linear(50, 25), nn.ReLU(), nn.Dropout(final_dropout), Linear(25, 2))
+                                   Linear(50, 25), nn.ReLU(), nn.Dropout(final_dropout), Linear(25, n_out))   # n_out=3: licit / in-pattern / out-of-pattern
 
     def forward(self, x, edge_index, bs, seed_acc=None):
         x = {k: self.emb[k](v) for k, v in x.items()}
