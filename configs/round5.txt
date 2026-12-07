@@ -10,3 +10,10 @@
 --run-name c1_notime_lr3        --recency --no-time --lr 0.003
 --run-name c1_notime_b2         --recency --no-time --readout txn_acc
 --run-name c1_notime_c2         --recency --no-time --entity
+# wave 2 (starts as wave-1 GPUs free up): history features, calendar, one out-of-pattern probe
+--run-name c1_notime_pair       --recency --no-time --pair-feats
+--run-name c1_notime_win        --recency --no-time --window-feats
+--run-name c1_notime_pair_win   --recency --no-time --pair-feats --window-feats
+--run-name c1_notime_pair_s2    --recency --no-time --pair-feats --seed 2
+--run-name c1_notime_cal        --recency --no-time --calendar
+--run-name c1_notime_3c         --recency --no-time --three-class
