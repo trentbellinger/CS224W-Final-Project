@@ -1,0 +1,31 @@
+{
+  "dataset": "HI-Small",
+  "fan": [
+    25,
+    10
+  ],
+  "agg": "pna",
+  "ego": "shared",
+  "readout": "txn",
+  "meta": true,
+  "time": false,
+  "recency": true,
+  "entity": true,
+  "entity_fan": 10,
+  "pair_feats": true,
+  "window_feats": true,
+  "calendar": false,
+  "lr": 0.006213,
+  "hidden": 66,
+  "w_ce1": 1.0,
+  "w_ce2": 6.275,
+  "oop_weight": 1.0,
+  "three_class": false,
+  "dropout": 0.105,
+  "batch_size": 1024,
+  "epochs": 30,
+  "clip": 1.0,
+  "seed": 1,
+  "max_edges": null,
+  "entity_version": 2
+}

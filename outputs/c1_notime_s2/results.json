@@ -1,0 +1,78 @@
+{
+  "paper_protocol": {
+    "epoch": 19,
+    "val_f1": 0.6646848989298454,
+    "thr": 0.5,
+    "test": {
+      "f1": 0.7704098633788737,
+      "prec": 0.8316546762589928,
+      "rec": 0.7175667287399131
+    }
+  },
+  "ours": {
+    "epoch": 19,
+    "val_f1": 0.6694864048338368,
+    "thr": 0.5703587532043457,
+    "test": {
+      "f1": 0.7774744027303754,
+      "prec": 0.8635329795299469,
+      "rec": 0.7070142768466791
+    }
+  },
+  "pattern_recall": [
+    {
+      "pattern": "(illicit, not in a pattern)",
+      "n": 371,
+      "recall_paper": 0.013477088948787063,
+      "recall_ours": 0.005390835579514825
+    },
+    {
+      "pattern": "Bipartite",
+      "n": 66,
+      "recall_paper": 0.696969696969697,
+      "recall_ours": 0.6818181818181818
+    },
+    {
+      "pattern": "Cycle",
+      "n": 99,
+      "recall_paper": 0.8383838383838383,
+      "recall_ours": 0.8383838383838383
+    },
+    {
+      "pattern": "Fan-In",
+      "n": 123,
+      "recall_paper": 0.9186991869918699,
+      "recall_ours": 0.8780487804878049
+    },
+    {
+      "pattern": "Fan-Out",
+      "n": 131,
+      "recall_paper": 0.9083969465648855,
+      "recall_ours": 0.8931297709923665
+    },
+    {
+      "pattern": "Gather-Scatter",
+      "n": 381,
+      "recall_paper": 1.0,
+      "recall_ours": 0.994750656167979
+    },
+    {
+      "pattern": "Random",
+      "n": 84,
+      "recall_paper": 0.9642857142857143,
+      "recall_ours": 0.9523809523809523
+    },
+    {
+      "pattern": "Scatter-Gather",
+      "n": 239,
+      "recall_paper": 0.9916317991631799,
+      "recall_ours": 0.9874476987447699
+    },
+    {
+      "pattern": "Stack",
+      "n": 117,
+      "recall_paper": 0.7777777777777778,
+      "recall_ours": 0.7606837606837606
+    }
+  ]
+}

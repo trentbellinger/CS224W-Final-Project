@@ -1,0 +1,23 @@
+{
+  "dataset": "HI-Small",
+  "fan": [
+    25,
+    10
+  ],
+  "agg": "pna",
+  "ego": "shared",
+  "readout": "txn",
+  "meta": true,
+  "time": true,
+  "recency": false,
+  "lr": 0.006213,
+  "hidden": 66,
+  "w_ce1": 1.0,
+  "w_ce2": 6.275,
+  "dropout": 0.105,
+  "batch_size": 1024,
+  "epochs": 30,
+  "clip": 1.0,
+  "seed": 2,
+  "max_edges": null
+}
