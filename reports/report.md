@@ -1,16 +1,44 @@
 # Run metrics: IBM AML HI-Small
 
-Generated 2026-12-07 21:58 by `report.py` at commit `b55e0c1`: 62 finished runs in 28 variants, plus 1 unfinished: deep_b2 (stopped at 14/30 epochs). Val: 965,524 txns, 1,036 illicit. Test: 863,900 txns, 1,611 illicit.
+Generated 2026-12-07 22:22 by `report.py` at commit `52cc726`: 62 finished runs in 28 variants, plus 1 unfinished: deep_b2 (stopped at 14/30 epochs). Val: 965,524 txns, 1,036 illicit. Test: 863,900 txns, 1,611 illicit.
 
 **How to read this report**
 
 - A **variant** is a set of runs with identical settings except the seed; it is named after its seed-1 run, and *runs* counts them. Most variants have one run; c1_notime_pair_win_c2 5, c1_notime_pair_win 5, c1_notime_pair_win_dir 3, c1_notime_pair_c2 2, c1_notime_pair 5, c1_notime_c2v2 5, c1 2, c1_notime_dj 3, c1_notime 5, c1_notime_cal 2, c1_notime_dir 3, r0 5.
 - Numbers are the **mean over a variant's runs**; **±** is the standard deviation across them (training randomness).
-- **Δ** = variant mean − r0 mean (r0 = the baseline, 3 seeds), with a 95% interval from the paired cluster bootstrap (1000 resamples). That interval covers the evaluation sample only, so read it next to the ± spread.
+- **Δ** = variant mean − r0 mean (r0 = the baseline, 5 seeds), with a 95% interval from the paired cluster bootstrap (1000 resamples). That interval covers the evaluation sample only, so read it next to the ± spread.
 - **paper** protocol: epoch with the best val F1 at threshold 0.5, scored at 0.5 (Egressy et al.: Multi-PNA+EU 68.16 ± 2.65 test F1, 5 seeds). **ours**: epoch with the best val F1 at its val-tuned threshold, scored at that threshold.
 - Choose on **val**; test is shown for reference (val F1 is also the selection metric, so it is biased upward).
 - **Evaluation mode differs**: runs with disjoint training (B1) are also *evaluated* disjoint during training, all others shared. Disjoint evaluation alone adds about 1 point to models with ego flags, so compare B1 with the rest in §5, where every checkpoint is scored both ways.
 - **C2 caveat**: c2 and c1_notime_c2 count an owner's accounts among those that ever transact, val and test included (a small leak: the counts differ for 2% of owners). The runs marked *fixed owner counts* count them from the accounts file instead, which is static customer data like the account metadata.
+
+## Ablation ladder
+
+Each rung adds one change to the rung above it. **Test set**, mean ± sd over each rung's runs (individual models, no ensembles); **Δ test F1** = change from the rung above, mean over runs, with a 95% paired cluster-bootstrap interval over the test sample. Val F1 is shown because epochs (and the changes kept) were chosen on it. Egressy et al., Multi-PNA+EU: 68.16 ± 2.65 test F1 (paper protocol, 5 seeds).
+
+**ours protocol**
+
+| variant | adds | runs | test F1 | Δ test F1 | test precision | test recall | test AP | val F1 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **r0** | baseline | 5 | 69.47 ± 1.58 |  | 72.9 ± 4.9 | 66.6 ± 2.7 | 70.3 ± 1.9 | 66.39 ± 1.95 |
+| c1_notime | + recency features (C1), − timestamp | 5 | 77.18 ± 1.20 | +7.70 [+6.3, +9.3] | 88.4 ± 2.7 | 68.6 ± 1.6 | 77.0 ± 1.4 | 67.73 ± 0.52 |
+| c1_notime_pair | + pair history | 5 | 77.25 ± 0.63 | +0.07 [-0.6, +0.8] | 87.0 ± 3.2 | 69.6 ± 2.3 | 76.8 ± 1.2 | 68.74 ± 0.26 |
+| c1_notime_pair_win | + account windows | 5 | 78.58 ± 0.51 | +1.33 [+0.1, +2.5] | 92.5 ± 0.9 | 68.3 ± 0.9 | 77.4 ± 0.6 | 69.51 ± 0.29 |
+| c1_notime_pair_win_c2 | + entity nodes (C2), fixed owner counts | 5 | 78.47 ± 0.68 | -0.12 [-1.4, +1.0] | 92.3 ± 1.4 | 68.3 ± 1.5 | 78.1 ± 0.6 | 70.11 ± 0.56 |
+
+**paper protocol**
+
+| variant | adds | runs | test F1 | Δ test F1 | test precision | test recall | test AP | val F1 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **r0** | baseline | 5 | 65.49 ± 1.51 |  | 62.5 ± 5.3 | 69.3 ± 3.8 | 70.5 ± 3.2 | 63.71 ± 1.92 |
+| c1_notime | + recency features (C1), − timestamp | 5 | 77.00 ± 0.48 | +11.51 [+10.0, +13.1] | 85.6 ± 2.9 | 70.1 ± 1.8 | 77.6 ± 0.6 | 67.05 ± 0.44 |
+| c1_notime_pair | + pair history | 5 | 76.85 ± 0.41 | -0.15 [-0.8, +0.6] | 84.4 ± 4.4 | 70.7 ± 2.4 | 77.1 ± 0.9 | 68.08 ± 0.53 |
+| c1_notime_pair_win | + account windows | 5 | 79.07 ± 0.86 | +2.22 [+1.1, +3.3] | 89.1 ± 1.2 | 71.1 ± 1.0 | 78.0 ± 0.7 | 68.40 ± 1.06 |
+| c1_notime_pair_win_c2 | + entity nodes (C2), fixed owner counts | 5 | 77.98 ± 0.78 | -1.09 [-1.9, -0.3] | 89.1 ± 3.3 | 69.4 ± 1.5 | 77.6 ± 1.4 | 69.08 ± 0.63 |
+
+![ablation ladder](figures/ladder.png)
+
+Dots: single runs (test F1). Black bar: the rung's mean. Each label gives the change from the rung above.
 
 ## 1. Leaderboard
 

@@ -36,6 +36,7 @@ SPLITS = ("val", "test")
 NOT_IN = "(illicit, not in a pattern)"
 BASE = "r0"
 LEAD = "c1_notime"                          # the current best line: unfinished runs are also compared with it
+LADDER = ["r0", "c1_notime", "c1_notime_pair", "c1_notime_pair_win", "c1_notime_pair_win_c2"]   # ablation ladder: one change per rung
 ADDED = {"recency": False, "entity": False, "entity_fan": 10, "pair_feats": False, "window_feats": False,   # settings newer
          "calendar": False, "oop_weight": 1.0, "three_class": False,                                       # than some runs
          "parent_links": False, "direction": "none"}
@@ -88,7 +89,7 @@ def logit(p):
 
 
 # ---------------------------------------------------------------- output helpers
-LEFT = ("run", "variant", "change vs r0", "status", "split", "protocol", "pattern", "caught by", "seed")
+LEFT = ("run", "variant", "change vs r0", "adds", "status", "split", "protocol", "pattern", "caught by", "seed")
 
 
 def md_table(rows):
@@ -226,6 +227,7 @@ def main():
     p.add_argument("--runs", nargs="*", help="run names in outputs/ (default: every full-data run)")
     p.add_argument("--shortlist", nargs="*", help="variants overlaid in the curve figures (default: r0 + the 4 best on val)")
     p.add_argument("--outputs", default="outputs"); p.add_argument("--out", default="reports")
+    p.add_argument("--ladder", nargs="*", default=LADDER, help="variants of the ablation ladder, in order (each adds one change)")
     p.add_argument("--n-boot", type=int, default=1000); p.add_argument("--seed", type=int, default=0)
     p.add_argument("--data", default="data"); p.add_argument("--cache", default="cache")
     a = p.parse_args()
@@ -305,7 +307,7 @@ def main():
       "*runs* counts them. Most variants have one run; "
       + ", ".join(f"{v} {len(mem(v, 'ours'))}" for v in order if len(mem(v, "ours")) > 1) + ".\n"
       "- Numbers are the **mean over a variant's runs**; **±** is the standard deviation across them (training randomness).\n"
-      "- **Δ** = variant mean − r0 mean (r0 = the baseline, 3 seeds), with a 95% interval from the paired cluster bootstrap "
+      f"- **Δ** = variant mean − r0 mean (r0 = the baseline, {len(mem(BASE, 'ours'))} seeds), with a 95% interval from the paired cluster bootstrap "
       f"({a.n_boot} resamples). That interval covers the evaluation sample only, so read it next to the ± spread.\n"
       "- **paper** protocol: epoch with the best val F1 at threshold 0.5, scored at 0.5 (Egressy et al.: Multi-PNA+EU "
       f"{E.PAPER['Multi-PNA+EU'][0]:.2f} ± {E.PAPER['Multi-PNA+EU'][1]:.2f} test F1, 5 seeds). **ours**: epoch with the best "
@@ -317,6 +319,46 @@ def main():
       "- **C2 caveat**: c2 and c1_notime_c2 count an owner's accounts among those that ever transact, val and test included "
       "(a small leak: the counts differ for 2% of owners). The runs marked *fixed owner counts* count them from the accounts "
       "file instead, which is static customer data like the account metadata.\n")
+
+    # ---- ablation ladder: one change per rung; test metrics of the individual runs (mean ± sd over seeds)
+    lad = [v for v in a.ladder if v in done_v]
+    if len(lad) > 1:
+        w("## Ablation ladder\n")
+        w("Each rung adds one change to the rung above it. **Test set**, mean ± sd over each rung's runs (individual models, "
+          "no ensembles); **Δ test F1** = change from the rung above, mean over runs, with a 95% paired cluster-bootstrap "
+          "interval over the test sample. Val F1 is shown because epochs (and the changes kept) were chosen on it. "
+          f"Egressy et al., Multi-PNA+EU: {E.PAPER['Multi-PNA+EU'][0]:.2f} ± {E.PAPER['Multi-PNA+EU'][1]:.2f} test F1 "
+          "(paper protocol, 5 seeds).\n")
+        for pr in ("ours", "paper"):
+            w(f"**{pr} protocol**\n"); rows = []
+            for i, v in enumerate(lad):
+                ms, prev = mem(v, pr), (lad[i - 1] if i else None)
+                tst = lambda key, nd=2: msd([P["test"][(m, pr)][key] for m in ms], nd)
+                rows.append({"variant": f"**{v}**" if v == BASE else v,
+                             "adds": "baseline" if prev is None else describe(runs[v]["cfg"], runs[prev]["cfg"]), "runs": len(ms),
+                             "test F1": tst("F1"),
+                             "Δ test F1": "" if prev is None else f"{vmean(v, pr, 'test') - vmean(prev, pr, 'test'):+.2f} "
+                                          + dci_s((boot_mean(v, pr, "test") - boot_mean(prev, pr, "test")) * 100),
+                             "test precision": tst("P", 1), "test recall": tst("R", 1),
+                             "test AP": msd([100 * ap["test"][(m, pr)] for m in ms], 1),
+                             "val F1": msd([P["val"][(m, pr)]["F1"] for m in ms])})
+            w(md_table(rows) + "\n")
+        fig, axs = plt.subplots(1, 2, figsize=(12, 0.5 * len(lad) + 1.4), sharey=True)
+        for ax, pr in zip(axs, ("ours", "paper")):
+            for i, v in enumerate(lad):
+                xs = [P["test"][(m, pr)]["F1"] for m in mem(v, pr)]
+                ax.scatter(xs, [i] * len(xs), s=40, color=V[v]["color"] or INK2, edgecolor=SURF, linewidth=1, zorder=3)
+                ax.plot([np.mean(xs)] * 2, [i - 0.32, i + 0.32], color=INK, lw=2, zorder=4)
+            if pr == "paper":
+                ref = E.PAPER["Multi-PNA+EU"][0]; ax.axvline(ref, color=MUTED, lw=0.9, ls="--", zorder=1)
+                ax.annotate(f"Egressy et al. {ref:.2f}", (ref, -0.6), xytext=(4, 0), textcoords="offset points",
+                            color=INK2, fontsize=8, va="center")
+            ax.set_title(f"test F1, {pr} protocol"); ax.set_xlabel("F1 (%)"); ax.grid(axis="y", visible=False)
+        axs[0].set_yticks(range(len(lad)), [v if i == 0 else f"{v}\n{describe(runs[v]['cfg'], runs[lad[i - 1]]['cfg'])}"
+                                            for i, v in enumerate(lad)])
+        axs[0].set_ylim(len(lad) - 0.5, -1); fig.tight_layout(); save(fig, figdir, "ladder.png")
+        w("![ablation ladder](figures/ladder.png)\n")
+        w("Dots: single runs (test F1). Black bar: the rung's mean. Each label gives the change from the rung above.\n")
 
     # ---- 1. leaderboard
     w("## 1. Leaderboard\n")
