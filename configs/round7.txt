@@ -17,3 +17,9 @@
 --run-name c1_notime_dir              --recency --no-time --parent-links --direction acc --seed 1
 --run-name c1_notime_dir_s2           --recency --no-time --parent-links --direction acc --seed 2
 --run-name c1_notime_dir_s3           --recency --no-time --parent-links --direction acc --seed 3
+# Appended while the job ran: ablation-ladder seeds (r0 -> + C1 without the timestamp -> + pair -> + windows -> + C2, 5 seeds
+# per rung; the plain c1 rung, C1 with the timestamp, is left out)
+--run-name r0_s4                      --seed 4
+--run-name r0_s5                      --seed 5
+--run-name c1_notime_s4               --recency --no-time --seed 4
+--run-name c1_notime_s5               --recency --no-time --seed 5
