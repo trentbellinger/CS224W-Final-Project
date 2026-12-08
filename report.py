@@ -323,6 +323,10 @@ def main():
     # ---- ablation ladder: one change per rung; test metrics of the individual runs (mean ± sd over seeds)
     lad = [v for v in a.ladder if v in done_v]
     if len(lad) > 1:
+        # the ladder's own bootstrap, over its runs only (as final_model_and_ablation.ipynb does), so both give the same intervals
+        lboot = E.bootstrap_f1(Y["test"], {(m, pr): pred["test"][(m, pr)] for v in lad for pr in PROTOS for m in mem(v, pr)},
+                               CL["test"], a.n_boot, a.seed)
+        lmean = lambda v, pr: np.mean([lboot[(m, pr)] for m in mem(v, pr)], 0)
         w("## Ablation ladder\n")
         w("Each rung adds one change to the rung above it. **Test set**, mean ± sd over each rung's runs (individual models, "
           "no ensembles); **Δ test F1** = change from the rung above, mean over runs, with a 95% paired cluster-bootstrap "
@@ -338,7 +342,7 @@ def main():
                              "adds": "baseline" if prev is None else describe(runs[v]["cfg"], runs[prev]["cfg"]), "runs": len(ms),
                              "test F1": tst("F1"),
                              "Δ test F1": "" if prev is None else f"{vmean(v, pr, 'test') - vmean(prev, pr, 'test'):+.2f} "
-                                          + dci_s((boot_mean(v, pr, "test") - boot_mean(prev, pr, "test")) * 100),
+                                          + dci_s((lmean(v, pr) - lmean(prev, pr)) * 100),
                              "test precision": tst("P", 1), "test recall": tst("R", 1),
                              "test AP": msd([100 * ap["test"][(m, pr)] for m in ms], 1),
                              "val F1": msd([P["val"][(m, pr)]["F1"] for m in ms])})
